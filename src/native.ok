@@ -1,0 +1,139 @@
+module mongodb/native;
+
+// The native extension of okkama-mongodb (C ABI 1, Rust SDK). Use the wrapper
+// module mongodb; these declarations match the Rust exports in
+// native/src/lib.rs (okkama ext declare prints the same signatures).
+//
+// BSON travels as columns, one entry per node in each: kinds (the BSON element
+// type number), a and b (integer payloads, or a container's child count or
+// position), names, texts, floats and blobs. A request lists its nodes in
+// preorder, a reply breadth first. Operation failures come back as replies
+// holding {error: {...}}.
+
+// A client: the driver's connection pool and monitors; MongoClient owns it.
+native object Client;
+
+// An explicit session; MongoSession owns it.
+native object Session;
+
+// A server cursor; MongoCursor owns it.
+native object Cursor;
+
+// One reply document as columns, perhaps with a cursor; read and released at once.
+native object Reply;
+
+// A client from the settings document and the UTF-8 password; does not wait for a server.
+native async connect(
+    kinds is @int,
+    a is @int,
+    b is @int,
+    names is @string,
+    texts is @string,
+    floats is @float,
+    blobs is @@byte,
+    password is Maybe<@byte>
+) is Client;
+
+// Runs the operation op with its request document.
+native async call(
+    client is Client,
+    op is string,
+    kinds is @int,
+    a is @int,
+    b is @int,
+    names is @string,
+    texts is @string,
+    floats is @float,
+    blobs is @@byte
+) is Reply;
+
+// Runs the operation op through a session.
+native async call_in(
+    session is Session,
+    op is string,
+    kinds is @int,
+    a is @int,
+    b is @int,
+    names is @string,
+    texts is @string,
+    floats is @float,
+    blobs is @@byte
+) is Reply;
+
+// The reply's kind, a and b per node, interleaved, breadth first.
+native reply_ints(reply is Reply) is @int;
+
+// The reply's field names.
+native reply_names(reply is Reply) is @string;
+
+// The reply's text payloads.
+native reply_texts(reply is Reply) is @string;
+
+// The reply's double payloads.
+native reply_floats(reply is Reply) is @float;
+
+// The reply's byte payloads.
+native reply_blobs(reply is Reply) is @@byte;
+
+// Takes the reply's cursor; no_cursor when it has none.
+native reply_cursor(reply is Reply) is Cursor;
+
+// Releases the reply; a cursor still in it is closed.
+native reply_release(reply is Reply) is void;
+
+// Up to max documents of the cursor: {documents, exhausted} or {error}.
+native async cursor_next(cursor is Cursor, max is int) is Reply;
+
+// Closes the cursor (killCursors unless it was exhausted) and releases it.
+native cursor_close(cursor is Cursor) is void;
+
+// A session; the request holds causal_consistency.
+native async session_start(
+    client is Client,
+    kinds is @int,
+    a is @int,
+    b is @int,
+    names is @string,
+    texts is @string,
+    floats is @float,
+    blobs is @@byte
+) is Session;
+
+// Starts a transaction with its options document: {} or {error}.
+native async transaction_start(
+    session is Session,
+    kinds is @int,
+    a is @int,
+    b is @int,
+    names is @string,
+    texts is @string,
+    floats is @float,
+    blobs is @@byte
+) is Reply;
+
+// Commits the session's transaction: {} or {error}.
+native async transaction_commit(session is Session) is Reply;
+
+// Aborts the session's transaction: {} or {error}.
+native async transaction_abort(session is Session) is Reply;
+
+// Whether a transaction is open in the session.
+native session_in_transaction(session is Session) is bool;
+
+// How many of the session's transactions were aborted after a cancelled or timed-out operation.
+native session_interrupted(session is Session) is int;
+
+// Ends the session (an open transaction is aborted) and releases it.
+native session_end(session is Session) is void;
+
+// Closes the client within its close_timeout; later calls fail with closed.
+native async close(client is Client) is void;
+
+// Releases the client; the driver closes its connections in the background.
+native client_release(client is Client) is void;
+
+// How many abandoned writes the client stopped on the server.
+native client_interrupts(client is Client) is int;
+
+// The 12 bytes of a new ObjectId.
+native object_id() is @byte;

@@ -1,0 +1,3416 @@
+module mongodb;
+
+import "native" as mn;
+import "async/atomic" take Atomic;
+import "crypto/secret" take SecretBytes;
+import "encoding/base64" take Base64Encoded;
+import "encoding/hex" take HexEncoded, HexDecoded, InvalidHex;
+import "io/stream" take Closing;
+import "json" take Json;
+import "math/decimal" take Decimal;
+import "time/clock" take Instant;
+import "time/duration" take Duration;
+
+// A MongoDB client: typed BSON, CRUD, find and aggregation cursors, bulk
+// writes, indexes, sessions and transactions. A thin wrapper over a Rust
+// extension (mongodb/native) around the official MongoDB Rust driver.
+//
+//     let client = await Mongo(uri: "mongodb://localhost:27017/?replicaSet=rs0").client();
+//     let people = client.database("app").collection("people");
+//     let id = await people.insert_one(BsonDocument(BsonField("name", "Ada"), BsonField("born", 1815)));
+//     match await people.find_one(BsonDocument(BsonField("name", "Ada"))) {
+//         case Maybe.some(found): Stdout().writeln(found.text("name"));
+//         case Maybe.none: Stdout().writeln("missing");
+//     }
+//
+// BSON is typed: every value says its BSON type (Bson.int32 or Bson.int64,
+// Bson.double or Bson.decimal128, Bson.binary with its subtype, Bson.datetime
+// in UTC milliseconds), and a missing field (maybe() gives none) is not a null
+// one (Bson.null_value).
+//
+// Nothing is sent twice by this package. A write whose answer did not arrive
+// (a timeout, a cancellation, a broken connection) has an unknown outcome: the
+// error says so (MongoOutcome.unknown) and the program decides what to do.
+// Retryable writes of the driver are off unless MongoOptions turns them on.
+
+// The smallest int32.
+const INT32_MIN = -2147483648;
+
+// The largest int32.
+const INT32_MAX = 2147483647;
+
+// The smallest int64 (also of BSON datetimes, in milliseconds).
+const INT64_MIN = -9223372036854775808;
+
+// The largest int64.
+const INT64_MAX = 9223372036854775807;
+
+// The largest unsigned 32-bit number (timestamps).
+const UINT32_MAX = 4294967295;
+
+// Whether a failed operation may have changed data.
+//
+// - `not_applied`: nothing was applied (refused before sending, a read, or a
+//   server error that rejects the whole single-document write).
+// - `applied`: applied on the primary, but the write concern was not
+//   confirmed (it may still be rolled back).
+// - `partial`: some writes of a multi-document write went in; the failure
+//   lists which.
+// - `unknown`: it may or may not have been applied, in whole or in part.
+enum MongoOutcome = (
+    // Nothing was applied.
+    not_applied,
+    // Applied on the primary; the write concern was not confirmed.
+    applied,
+    // Some writes went in.
+    partial,
+    // Unknown: may or may not have been applied.
+    unknown
+);
+
+// What went wrong. No case carries a password, a connection string or (unless
+// MongoOptions.server_messages is on) the server's own text, which can quote
+// document values. MongoErrorInfo reads the outcome and the labels of any
+// case.
+enum MongoError is Error = (
+    // An argument or a BSON value was refused before anything was sent.
+    invalid_argument(message is string),
+    // A BsonDocument has no field name.
+    missing_field(name is string),
+    // A BsonDocument field has another BSON type than the one asked for
+    // (types as MongoDB's $type spells them: int, long, double, ...).
+    wrong_type(name is string, expected is string, actual is string),
+    // The connection string or an option is not usable (also TLS files).
+    config(message is string),
+    // No suitable server within server_selection_timeout (refused,
+    // unreachable, TLS handshake, no primary). Nothing was sent.
+    connect(message is string),
+    // The server refused the credentials. Nothing was sent.
+    auth(message is string),
+    // MongoOptions.operation_timeout (or the call's own timeout) passed
+    // first. A read was dropped; a write may have been applied.
+    timeout(outcome is MongoOutcome, message is string),
+    // The connection broke during the operation.
+    network(outcome is MongoOutcome, message is string),
+    // The server answered with a command error: its code and code name, and
+    // the error labels separated by spaces.
+    server(
+        code is int,
+        code_name is string,
+        outcome is MongoOutcome,
+        labels is string,
+        message is string
+    ),
+    // Write errors or a write concern error: the first error's code and code
+    // name, how many writes failed, and the labels. insert_many_report and
+    // bulk_write_report give every write's fate instead of throwing this.
+    write(
+        code is int,
+        code_name is string,
+        outcome is MongoOutcome,
+        failed is int,
+        labels is string,
+        message is string
+    ),
+    // Not allowed in the session's transaction state, such as commit after
+    // abort, or a transaction already open.
+    transaction(message is string),
+    // The client, session or cursor handle was closed.
+    closed,
+    // The cursor was closed, read to its end or ended by a failure.
+    cursor_closed,
+    // The server or deployment does not support this (bulk writes before
+    // MongoDB 8.0).
+    unsupported(message is string),
+    // The caller gave up (the program normally sees Cancelled instead).
+    cancelled(outcome is MongoOutcome),
+    // A reply that could not be read, or another failure of the extension.
+    internal(message is string)
+);
+
+// The outcome and labels of any MongoError.
+//
+//     catch failure is MongoError {
+//         let info = MongoErrorInfo(failure);
+//         if info.transient() { ... run the whole transaction again ... }
+//     }
+object MongoErrorInfo {
+    has error is MongoError;
+
+    // The details of error.
+    MongoErrorInfo(error is MongoError) {
+        self.error = error;
+    }
+
+    // Whether the operation may have changed data. Errors raised before
+    // sending, and reads, are not_applied.
+    outcome() is MongoOutcome {
+        match error {
+            case MongoError.timeout(outcome, _): outcome;
+            case MongoError.network(outcome, _): outcome;
+            case MongoError.server(_, _, outcome, _, _): outcome;
+            case MongoError.write(_, _, outcome, _, _, _): outcome;
+            case MongoError.cancelled(outcome): outcome;
+            case _: MongoOutcome.not_applied;
+        }
+    }
+
+    // The server's error code, 0 when there is none.
+    code() is int {
+        match error {
+            case MongoError.server(code, _, _, _, _): code;
+            case MongoError.write(code, _, _, _, _, _): code;
+            case _: 0;
+        }
+    }
+
+    // The server's error labels: TransientTransactionError,
+    // UnknownTransactionCommitResult, RetryableWriteError, ...
+    labels() is @string {
+        let joined = match error {
+            case MongoError.server(_, _, _, labels, _): labels;
+            case MongoError.write(_, _, _, _, labels, _): labels;
+            case _: "";
+        };
+        if joined == "": [] else: joined.split(" ");
+    }
+
+    // Whether the server aborted the transaction and the whole transaction
+    // may be run again from its start (TransientTransactionError). The
+    // package never does that by itself.
+    transient() is bool {
+        self.labels().contains("TransientTransactionError");
+    }
+
+    // Whether a commit's outcome is unknown (UnknownTransactionCommitResult).
+    // Committing again is allowed and safe on the server; the package never
+    // does it by itself.
+    unknown_commit() is bool {
+        self.labels().contains("UnknownTransactionCommitResult");
+    }
+
+    test "outcome and labels" {
+        let info = MongoErrorInfo(MongoError.server(
+            112,
+            "WriteConflict",
+            MongoOutcome.not_applied,
+            "TransientTransactionError",
+            "x"
+        ));
+        test.is(info.transient(), true);
+        test.is(info.unknown_commit(), false);
+        test.is(info.code(), 112);
+        test.is(
+            MongoErrorInfo(MongoError.timeout(MongoOutcome.unknown, "t")).outcome(),
+            MongoOutcome.unknown
+        );
+        test.is(MongoErrorInfo(MongoError.closed).labels(), @string());
+    }
+}
+
+// One write error of a multi-document write: the index of the write in the
+// request, the server's code and code name.
+object MongoWriteError {
+    has index, code is int;
+    has code_name is string;
+    has server_text is Maybe<string>;
+
+    // A write error as the server reported it.
+    MongoWriteError(index is int, code is int, code_name is string, server_text is Maybe<string>) {
+        self.index = index;
+        self.code = code;
+        self.code_name = code_name;
+        self.server_text = server_text;
+    }
+
+    // The position of the failed write in the request.
+    index() is int {
+        index;
+    }
+
+    // The server's error code, such as 11000 (duplicate key).
+    code() is int {
+        code;
+    }
+
+    // The server's code name, "" when it sent none.
+    code_name() is string {
+        code_name;
+    }
+
+    // The server's message, only with MongoOptions.server_messages.
+    server_message() is Maybe<string> {
+        server_text;
+    }
+}
+
+// The {error: {...}} document of a reply, as a MongoError.
+hidden object MongoFailure {
+    has origin is BsonDocument;
+
+    MongoFailure(origin is BsonDocument) {
+        self.origin = origin;
+    }
+
+    outcome() is MongoOutcome {
+        match origin.text("outcome") {
+            case "not_applied": MongoOutcome.not_applied;
+            case "applied": MongoOutcome.applied;
+            case "partial": MongoOutcome.partial;
+            case _: MongoOutcome.unknown;
+        }
+    }
+
+    kind() is string {
+        origin.text("kind");
+    }
+
+    message() is string {
+        match origin.maybe_text("server_message") {
+            case Maybe.some(text): origin.text("message") + ": " + text;
+            case Maybe.none: origin.text("message");
+        }
+    }
+
+    labels() is string {
+        let names = origin.list("labels").map() -> label {
+            match label {
+                case Bson.string(text): text;
+                case _: "";
+            }
+        };
+        names.join(" ");
+    }
+
+    details() is BsonDocument {
+        match origin.maybe("details") {
+            case Maybe.some(Bson.document(inner)): inner;
+            case _: BsonDocument();
+        }
+    }
+
+    write_errors() is @MongoWriteError {
+        match self.details().maybe("write_errors") {
+            case Maybe.some(Bson.array(items)): items.map() -> item {
+                match item {
+                    case Bson.document(one): MongoWriteError(
+                        index: one.int("index"),
+                        code: one.int("code"),
+                        code_name: one.text("code_name"),
+                        server_text: one.maybe_text("server_message")
+                    );
+                    case _: MongoWriteError(
+                        index: -1,
+                        code: 0,
+                        code_name: "",
+                        server_text: Maybe<string>.none
+                    );
+                }
+            };
+            case _: [];
+        }
+    }
+
+    error() is MongoError {
+        let message = self.message();
+        let code = origin.int("code");
+        let name = origin.text("code_name");
+        match self.kind() {
+            case "invalid_argument": MongoError.invalid_argument(message);
+            case "config": MongoError.config(message);
+            case "connect": MongoError.connect(message);
+            case "auth": MongoError.auth(message);
+            case "timeout": MongoError.timeout(self.outcome(), message);
+            case "cancelled": MongoError.cancelled(self.outcome());
+            case "network": MongoError.network(self.outcome(), message);
+            case "server": MongoError.server(code, name, self.outcome(), self.labels(), message);
+            case "write": MongoError.write(
+                code,
+                name,
+                self.outcome(),
+                self.write_errors().size(),
+                self.labels(),
+                message
+            );
+            case "transaction": MongoError.transaction(message);
+            case "closed": MongoError.closed;
+            case "cursor_closed": MongoError.cursor_closed;
+            case "unsupported": MongoError.unsupported(message);
+            case _: MongoError.internal(message);
+        }
+    }
+
+    test "error documents become MongoErrors" {
+        let no_labels is @Bson = [];
+        let failure = MongoFailure(BsonDocument(
+            BsonField("kind", "write"),
+            BsonField("outcome", "partial"),
+            BsonField("code", 11000),
+            BsonField("code_name", "DuplicateKey"),
+            BsonField("labels", no_labels),
+            BsonField("message", "insert_many: some writes failed"),
+            BsonField("details", BsonDocument(BsonField("write_errors", [
+                Bson.document(
+                    BsonDocument(
+                        BsonField("index", 1),
+                        BsonField("code", 11000),
+                        BsonField("code_name", "")
+                    )
+                )
+            ])))
+        ));
+        test.is(
+            failure.error(),
+            MongoError.write(
+                11000,
+                "DuplicateKey",
+                MongoOutcome.partial,
+                1,
+                "",
+                "insert_many: some writes failed"
+            )
+        );
+        test.is(failure.write_errors()[0].index(), 1);
+    }
+}
+
+// A native failure (creating a client or a session, or a released handle) as
+// a MongoError.
+hidden object MongoNativeFailure {
+    has failure is NativeFailure;
+
+    MongoNativeFailure(failure is NativeFailure) {
+        self.failure = failure;
+    }
+
+    error() is MongoError {
+        let message = failure.message();
+        match failure.code() {
+            case "invalid_argument": MongoError.invalid_argument(message);
+            case "config": MongoError.config(message);
+            case "connect": MongoError.connect(message);
+            case "auth": MongoError.auth(message);
+            case "timeout": MongoError.timeout(MongoOutcome.not_applied, message);
+            case "closed", "already_closed": MongoError.closed;
+            case "unsupported": MongoError.unsupported(message);
+            case _: MongoError.internal(failure.code() + ": " + message);
+        }
+    }
+}
+
+// A double that is not an Okkama float (Okkama floats are always finite).
+enum SpecialDouble = (
+    // Not a number.
+    nan,
+    // Positive infinity.
+    infinity,
+    // Negative infinity.
+    negative_infinity
+);
+
+// One BSON value, with its BSON type. Documents keep their field order. The
+// deprecated types are kept too, so that any stored document reads back
+// unchanged.
+enum Bson = (
+    // A finite 64-bit binary float.
+    double(value is float),
+    // A double NaN or infinity (Okkama floats are always finite).
+    special_double(value is SpecialDouble),
+    // UTF-8 text.
+    string(value is string),
+    // A nested document.
+    document(value is BsonDocument),
+    // An array.
+    array(items is @Bson),
+    // Bytes with a subtype.
+    binary(value is BsonBinary),
+    // The deprecated undefined value.
+    undefined,
+    // A 12-byte ObjectId.
+    object_id(value is ObjectId),
+    // true or false.
+    boolean(value is bool),
+    // UTC milliseconds since the Unix epoch.
+    datetime(value is BsonDateTime),
+    // null: the field is there, with no value (not the same as missing).
+    null_value,
+    // A regular expression and its option letters.
+    regex(pattern is string, options is string),
+    // The deprecated DBPointer: a namespace and an ObjectId.
+    db_pointer(namespace is string, id is ObjectId),
+    // JavaScript code.
+    javascript(code is string),
+    // The deprecated symbol.
+    symbol(value is string),
+    // JavaScript code with its scope (deprecated by MongoDB).
+    javascript_with_scope(code is string, scope is BsonDocument),
+    // A 32-bit integer: -2^31..2^31-1, checked when sent.
+    int32(value is int),
+    // The internal replication timestamp: seconds and an increment.
+    timestamp(time is int, increment is int),
+    // A 64-bit integer: -2^63..2^63-1, checked when sent.
+    int64(value is int),
+    // An IEEE 754 decimal128 number.
+    decimal128(value is Decimal128),
+    // Lower than every other value.
+    min_key,
+    // Higher than every other value.
+    max_key
+);
+
+// A 12-byte ObjectId.
+object ObjectId {
+    has data is @byte;
+
+    // A new ObjectId: the time in seconds, a per-process random value and a
+    // counter, made by the extension (needs the native library).
+    ObjectId() {
+        data = mn.object_id();
+    }
+
+    // The ObjectId of 24 hexadecimal digits; invalid_argument otherwise.
+    ObjectId(hex is string) {
+        confirm hex.length() == 24
+            else throw MongoError.invalid_argument("an ObjectId is 24 hexadecimal digits");
+        data = try {
+            HexDecoded(hex).bytes();
+        }
+        catch failure is InvalidHex {
+            throw MongoError.invalid_argument("an ObjectId is 24 hexadecimal digits");
+        };
+    }
+
+    // The ObjectId of exactly 12 bytes; invalid_argument otherwise.
+    ObjectId(bytes is @byte) {
+        confirm bytes.size() == 12
+            else throw MongoError.invalid_argument("an ObjectId is 12 bytes");
+        data = bytes;
+    }
+
+    // The 12 bytes.
+    bytes() is @byte {
+        data;
+    }
+
+    // 24 lower-case hexadecimal digits.
+    hex() is string {
+        HexEncoded(data).string();
+    }
+
+    // The same as hex().
+    string() is string {
+        self.hex();
+    }
+
+    // The creation time it carries, in whole seconds since the Unix epoch.
+    seconds() is int {
+        (0..4).reduce(0) -> total, index {
+            total * 256 + data[index].int();
+        };
+    }
+
+    test "ObjectIds from hex and bytes" {
+        let id = ObjectId("65a1b2c3d4e5f60718293a4b");
+        test.is(id.hex(), "65a1b2c3d4e5f60718293a4b");
+        test.is(id.bytes().size(), 12);
+        test.is(id.seconds(), 1705095875);
+        test.is(ObjectId(id.bytes()), id);
+        test.is(try? ObjectId("65a1"), Maybe<ObjectId>.none);
+        test.is(try? ObjectId("zz a1b2c3d4e5f60718293a4b"), Maybe<ObjectId>.none);
+        test.is(try? ObjectId([byte(1)]), Maybe<ObjectId>.none);
+    }
+}
+
+// A BSON datetime: UTC milliseconds since the Unix epoch, a signed 64-bit
+// number (before 1970 is negative).
+object BsonDateTime {
+    has count is int;
+
+    // millis milliseconds since the Unix epoch.
+    BsonDateTime(millis is int) {
+        confirm millis >= INT64_MIN && millis <= INT64_MAX
+            else throw MongoError.invalid_argument(
+                "a BSON datetime is a signed 64-bit count of milliseconds"
+            );
+        count = millis;
+    }
+
+    // instant, rounded down to the millisecond.
+    BsonDateTime(instant is Instant) {
+        let nanos = instant.unix_duration().nanoseconds();
+        let millis = (nanos - (nanos % 1000000 + 1000000) % 1000000) / 1000000;
+        count = millis.numerator();
+    }
+
+    // Milliseconds since the Unix epoch.
+    millis() is int {
+        count;
+    }
+
+    // The same moment as an Instant.
+    instant() is Instant {
+        Instant(Duration(seconds: rat(count, 1000)));
+    }
+
+    test "datetimes are milliseconds" {
+        test.is(BsonDateTime(Instant(Duration(seconds: rat(3, 2)))).millis(), 1500);
+        test.is(BsonDateTime(Instant(Duration(seconds: rat(-1, 2000)))).millis(), -1);
+        test.is(
+            BsonDateTime(1700000000123).instant(),
+            Instant(Duration(seconds: rat(1700000000123, 1000)))
+        );
+        test.is(try? BsonDateTime(INT64_MAX + 1), Maybe<BsonDateTime>.none);
+    }
+}
+
+// An IEEE 754-2008 decimal128 number, kept as its text: the server's
+// canonical form when read ("1.10", "-0", "1.0E+3", "NaN", "Infinity").
+object Decimal128 {
+    has text is string;
+
+    // The decimal128 written as text ("19.99", "1E-3", "NaN"); the extension
+    // checks it when it is sent (invalid_argument).
+    Decimal128(text is string) {
+        self.text = text;
+    }
+
+    // The exact value of decimal (it must fit 34 digits and the exponent
+    // range when sent).
+    Decimal128(value is Decimal) {
+        text = value.string();
+    }
+
+    // The text.
+    string() is string {
+        text;
+    }
+
+    // The value as an exact Decimal; invalid_argument for NaN and the
+    // infinities.
+    decimal() is Decimal {
+        try {
+            Decimal(text.replace("E", "e").replace("e+", "e"));
+        }
+        catch failure is Error {
+            throw MongoError.invalid_argument("this decimal128 is not a finite number");
+        }
+    }
+
+    test "decimal128 text and Decimal" {
+        test.is(Decimal128("1.10").decimal(), Decimal("1.1"));
+        test.is(Decimal128("1.0E+3").decimal(), Decimal("1000"));
+        test.is(Decimal128("-2E-3").decimal(), Decimal("-0.002"));
+        test.is(Decimal128(Decimal("19.99")).string(), "1.999e1");
+        test.is(try? Decimal128("NaN").decimal(), Maybe<Decimal>.none);
+    }
+}
+
+// BSON binary data: bytes and a subtype (0 generic, 4 UUID, 5 MD5, 128..255
+// user defined).
+object BsonBinary {
+    has kind is int;
+    has data is @byte;
+
+    // Generic binary data (subtype 0).
+    BsonBinary(bytes is @byte) {
+        kind = 0;
+        data = bytes;
+    }
+
+    // Binary data of subtype (0..255); invalid_argument otherwise.
+    BsonBinary(subtype is int, bytes is @byte) {
+        confirm subtype >= 0 && subtype <= 255
+            else throw MongoError.invalid_argument("a binary subtype is 0..255");
+        kind = subtype;
+        data = bytes;
+    }
+
+    // The subtype.
+    subtype() is int {
+        kind;
+    }
+
+    // The bytes.
+    bytes() is @byte {
+        data;
+    }
+}
+
+// One field of a document: a name and a BSON value.
+object BsonField {
+    has label is string;
+    has content is Bson;
+
+    // name and any BSON value.
+    BsonField(name is string, value is Bson) {
+        label = name;
+        content = value;
+    }
+
+    // Text: Bson.string.
+    BsonField(name is string, value is string) {
+        label = name;
+        content = Bson.string(value);
+    }
+
+    // An int, always as Bson.int64 (a signed 64-bit integer); write
+    // Bson.int32(n) for the 32-bit type. Out of range: invalid_argument when
+    // sent.
+    BsonField(name is string, value is int) {
+        label = name;
+        content = Bson.int64(value);
+    }
+
+    // A float: Bson.double.
+    BsonField(name is string, value is float) {
+        label = name;
+        content = Bson.double(value);
+    }
+
+    // A bool: Bson.boolean.
+    BsonField(name is string, value is bool) {
+        label = name;
+        content = Bson.boolean(value);
+    }
+
+    // A nested document.
+    BsonField(name is string, value is BsonDocument) {
+        label = name;
+        content = Bson.document(value);
+    }
+
+    // An ObjectId.
+    BsonField(name is string, value is ObjectId) {
+        label = name;
+        content = Bson.object_id(value);
+    }
+
+    // A datetime.
+    BsonField(name is string, value is BsonDateTime) {
+        label = name;
+        content = Bson.datetime(value);
+    }
+
+    // A decimal128.
+    BsonField(name is string, value is Decimal128) {
+        label = name;
+        content = Bson.decimal128(value);
+    }
+
+    // Binary data.
+    BsonField(name is string, value is BsonBinary) {
+        label = name;
+        content = Bson.binary(value);
+    }
+
+    // An array.
+    BsonField(name is string, items is @Bson) {
+        label = name;
+        content = Bson.array(items);
+    }
+
+    // The field name.
+    name() is string {
+        label;
+    }
+
+    // The value.
+    value() is Bson {
+        content;
+    }
+}
+
+// A BSON document: fields in order, names unique. Immutable: put() and
+// removed() give new documents.
+object BsonDocument {
+    has labels is @string;
+    has contents is @Bson;
+
+    // {}.
+    BsonDocument() {
+        labels = [];
+        contents = [];
+    }
+
+    // The fields in order; a repeated name is invalid_argument.
+    BsonDocument(fields is ...BsonField) {
+        let all is @BsonField = fields...;
+        let names = all.map() -> field {
+            field.name();
+        };
+        confirm BsonNames(names).unique()
+            else throw MongoError.invalid_argument("a field name is repeated");
+        labels = names;
+        contents = all.map() -> field {
+            field.value();
+        };
+    }
+
+    // The fields of a list in order; a repeated name is invalid_argument.
+    BsonDocument(list is @BsonField) {
+        let names = list.map() -> field {
+            field.name();
+        };
+        confirm BsonNames(names).unique()
+            else throw MongoError.invalid_argument("a field name is repeated");
+        labels = names;
+        contents = list.map() -> field {
+            field.value();
+        };
+    }
+
+    // The fields as two lists of the same size: each name with the value at its position.
+    BsonDocument(names is @string, values is @Bson) {
+        confirm names.size() == values.size()
+            else throw MongoError.invalid_argument("names and values differ in size");
+        confirm BsonNames(names).unique()
+            else throw MongoError.invalid_argument("a field name is repeated");
+        labels = names;
+        contents = values;
+    }
+
+    // How many fields.
+    size() is int {
+        labels.size();
+    }
+
+    // The field names in order.
+    names() is @string {
+        labels;
+    }
+
+    // The values in order.
+    values() is @Bson {
+        contents;
+    }
+
+    // The fields in order.
+    fields() is @BsonField {
+        (0..labels.size()).map() -> index {
+            BsonField(labels[index], contents[index]);
+        };
+    }
+
+    // Whether it has a field name (null counts: the field is there).
+    has(name is string) is bool {
+        labels.contains(name);
+    }
+
+    // The value of name; missing_field when there is none.
+    get(name is string) is Bson {
+        match labels.index_of(name) {
+            case Maybe.some(index): contents[index];
+            case Maybe.none: throw MongoError.missing_field(name);
+        }
+    }
+
+    // The value of name, none when the field is missing. A null field is
+    // some(Bson.null_value), not none.
+    maybe(name is string) is Maybe<Bson> {
+        match labels.index_of(name) {
+            case Maybe.some(index): Maybe.some(contents[index]);
+            case Maybe.none: Maybe<Bson>.none;
+        }
+    }
+
+    // Whether name is there and null.
+    is_null(name is string) is bool {
+        self.maybe(name) == Maybe.some(Bson.null_value);
+    }
+
+    // A string field.
+    text(name is string) is string {
+        match self.get(name) {
+            case Bson.string(value): value;
+            case _: throw self.wrong(name, "string");
+        }
+    }
+
+    // A string field, none when missing or null.
+    maybe_text(name is string) is Maybe<string> {
+        match self.maybe(name) {
+            case Maybe.some(Bson.string(value)): Maybe.some(value);
+            case Maybe.none: Maybe<string>.none;
+            case Maybe.some(Bson.null_value): Maybe<string>.none;
+            case _: throw self.wrong(name, "string");
+        }
+    }
+
+    // An int32 field.
+    int32(name is string) is int {
+        match self.get(name) {
+            case Bson.int32(value): value;
+            case _: throw self.wrong(name, "int32");
+        }
+    }
+
+    // An int64 field.
+    int64(name is string) is int {
+        match self.get(name) {
+            case Bson.int32(_): throw self.wrong(name, "int64");
+            case Bson.int64(value): value;
+            case _: throw self.wrong(name, "int64");
+        }
+    }
+
+    // An integer field of either width (int32 or int64).
+    int(name is string) is int {
+        match self.get(name) {
+            case Bson.int32(value): value;
+            case Bson.int64(value): value;
+            case _: throw self.wrong(name, "int32 or int64");
+        }
+    }
+
+    // A double field (finite).
+    double(name is string) is float {
+        match self.get(name) {
+            case Bson.double(value): value;
+            case _: throw self.wrong(name, "double");
+        }
+    }
+
+    // A boolean field.
+    boolean(name is string) is bool {
+        match self.get(name) {
+            case Bson.boolean(value): value;
+            case _: throw self.wrong(name, "bool");
+        }
+    }
+
+    // A nested document field.
+    document(name is string) is BsonDocument {
+        match self.get(name) {
+            case Bson.document(value): value;
+            case _: throw self.wrong(name, "document");
+        }
+    }
+
+    // An array field.
+    list(name is string) is @Bson {
+        match self.get(name) {
+            case Bson.array(items): items;
+            case _: throw self.wrong(name, "array");
+        }
+    }
+
+    // An ObjectId field.
+    object_id(name is string) is ObjectId {
+        match self.get(name) {
+            case Bson.object_id(value): value;
+            case _: throw self.wrong(name, "objectId");
+        }
+    }
+
+    // A datetime field.
+    datetime(name is string) is BsonDateTime {
+        match self.get(name) {
+            case Bson.datetime(value): value;
+            case _: throw self.wrong(name, "date");
+        }
+    }
+
+    // A decimal128 field.
+    decimal128(name is string) is Decimal128 {
+        match self.get(name) {
+            case Bson.decimal128(value): value;
+            case _: throw self.wrong(name, "decimal");
+        }
+    }
+
+    // A binary field.
+    binary(name is string) is BsonBinary {
+        match self.get(name) {
+            case Bson.binary(value): value;
+            case _: throw self.wrong(name, "binData");
+        }
+    }
+
+    // A copy with name set to value: replaced in place when it is there,
+    // added at the end otherwise.
+    put(name is string, value is Bson) is BsonDocument {
+        match labels.index_of(name) {
+            case Maybe.some(index): BsonDocument(
+                names: labels,
+                values: contents.replaced(index, value)
+            );
+            case Maybe.none: BsonDocument(names: labels + [name], values: contents + [value]);
+        }
+    }
+
+    // A copy without name (the same document when it is not there).
+    removed(name is string) is BsonDocument {
+        match labels.index_of(name) {
+            case Maybe.some(index): BsonDocument(
+                names: labels.removed_at(index),
+                values: contents.removed_at(index)
+            );
+            case Maybe.none: self;
+        }
+    }
+
+    // Relaxed Extended JSON (v2): plain JSON for strings, numbers, booleans,
+    // null, documents and arrays; {"$oid": ...}, {"$date": {"$numberLong":
+    // ...}}, {"$numberDecimal": ...}, {"$binary": ...} and the like for the
+    // other types. For reading and logs.
+    json() is string {
+        BsonText().document(self);
+    }
+
+    // The same as json().
+    string() is string {
+        self.json();
+    }
+
+    hidden wrong(name is string, expected is string) is MongoError {
+        MongoError.wrong_type(name, expected, BsonText().type_name(self.get(name)));
+    }
+
+    test "fields, null and missing" {
+        let doc = BsonDocument(
+            BsonField("name", "Ada"),
+            BsonField("born", 1815),
+            BsonField("small", Bson.int32(7)),
+            BsonField("note", Bson.null_value)
+        );
+        test.is(doc.text("name"), "Ada");
+        test.is(doc.int64("born"), 1815);
+        test.is(doc.int("small"), 7);
+        test.is(doc.int32("small"), 7);
+        test.is(doc.maybe("absent"), Maybe<Bson>.none);
+        test.is(doc.maybe("note"), Maybe.some(Bson.null_value));
+        test.is(doc.is_null("note"), true);
+        test.is(doc.is_null("absent"), false);
+        test.is(doc.has("note"), true);
+        test.is(doc.maybe_text("note"), Maybe<string>.none);
+        test.is(
+            test.throws(MongoError) {
+                doc.int32("born");
+            },
+            MongoError.wrong_type("born", "int32", "long")
+        );
+        test.is(
+            test.throws(MongoError) {
+                doc.get("absent");
+            },
+            MongoError.missing_field("absent")
+        );
+        test.is(doc.put("born", Bson.int32(1)).names(), ["name", "born", "small", "note"]);
+        test.is(doc.put("x", Bson.boolean(true)).names().last(), "x");
+        test.is(doc.removed("small").size(), 3);
+        test.is(try? BsonDocument(BsonField("a", 1), BsonField("a", 2)), Maybe<BsonDocument>.none);
+    }
+
+    test "documents print as relaxed Extended JSON" {
+        let doc = BsonDocument(
+            BsonField("s", "q\"uote"),
+            BsonField("i", Bson.int32(-3)),
+            BsonField("l", 5),
+            BsonField("d", 1.5),
+            BsonField("n", Bson.null_value),
+            BsonField("a", [Bson.boolean(true), Bson.document(BsonDocument())]),
+            BsonField("id", ObjectId("65a1b2c3d4e5f60718293a4b")),
+            BsonField("t", BsonDateTime(1500)),
+            BsonField("m", Decimal128("1.10")),
+            BsonField("b", BsonBinary(4, [byte(255), byte(0)])),
+            BsonField("nan", Bson.special_double(SpecialDouble.nan))
+        );
+        test.is(
+            doc.json(),
+            "{\"s\": \"q\\\"uote\", \"i\": -3, \"l\": 5, \"d\": 1.5, \"n\": null, \"a\": [true, {}], " +
+                "\"id\": {\"$oid\": \"65a1b2c3d4e5f60718293a4b\"}, \"t\": {\"$date\": {\"$numberLong\": \"1500\"}}, " +
+                "\"m\": {\"$numberDecimal\": \"1.10\"}, \"b\": {\"$binary\": {\"base64\": \"/wA=\", \"subType\": \"04\"}}, " +
+                "\"nan\": {\"$numberDouble\": \"NaN\"}}"
+        );
+    }
+}
+
+// Whether names are unique.
+hidden object BsonNames {
+    has names is @string;
+
+    BsonNames(names is @string) {
+        self.names = names;
+    }
+
+    unique() is bool {
+        (0..names.size()).all() -> index {
+            names.index_of(names[index]) == Maybe.some(index);
+        };
+    }
+}
+
+// Extended JSON text of BSON values.
+hidden object BsonText {
+    BsonText();
+
+    document(document is BsonDocument) is string {
+        let names = document.names();
+        let values = document.values();
+        let parts = (0..names.size()).map() -> index {
+            Json(names[index]).string() + ": " + self.value(values[index]);
+        };
+        "{" + parts.join(", ") + "}";
+    }
+
+    value(value is Bson) is string {
+        match value {
+            case Bson.double(number): number.string();
+            case Bson.special_double(special): "{\"$numberDouble\": \"" + self.special(special) +
+                "\"}";
+            case Bson.string(text): Json(text).string();
+            case Bson.document(inner): self.document(inner);
+            case Bson.array(items) {
+                let parts = items.map() -> item {
+                    self.value(item);
+                };
+                "[" + parts.join(", ") + "]";
+            }
+            case Bson.binary(data): "{\"$binary\": {\"base64\": \"" +
+                Base64Encoded(data.bytes()).string() + "\", \"subType\": \"" +
+                HexEncoded([data.subtype().byte()]).string() + "\"}}";
+            case Bson.undefined: "{\"$undefined\": true}";
+            case Bson.object_id(id): "{\"$oid\": \"" + id.hex() + "\"}";
+            case Bson.boolean(flag): flag.string();
+            case Bson.datetime(moment): "{\"$date\": {\"$numberLong\": \"" +
+                moment.millis().string() + "\"}}";
+            case Bson.null_value: "null";
+            case Bson.regex(pattern, options): "{\"$regularExpression\": {\"pattern\": " + Json(
+                pattern
+            ).string() +
+                ", \"options\": " + Json(options).string() + "}}";
+            case Bson.db_pointer(namespace, id): "{\"$dbPointer\": {\"$ref\": " +
+                Json(namespace).string() + ", \"$id\": {\"$oid\": \"" + id.hex() + "\"}}}";
+            case Bson.javascript(code): "{\"$code\": " + Json(code).string() + "}";
+            case Bson.symbol(text): "{\"$symbol\": " + Json(text).string() + "}";
+            case Bson.javascript_with_scope(code, scope): "{\"$code\": " + Json(code).string() +
+                ", \"$scope\": " + self.document(scope) + "}";
+            case Bson.int32(number): number.string();
+            case Bson.timestamp(time, increment): "{\"$timestamp\": {\"t\": " + time.string() +
+                ", \"i\": " + increment.string() + "}}";
+            case Bson.int64(number): number.string();
+            case Bson.decimal128(number): "{\"$numberDecimal\": \"" + number.string() + "\"}";
+            case Bson.min_key: "{\"$minKey\": 1}";
+            case Bson.max_key: "{\"$maxKey\": 1}";
+        }
+    }
+
+    special(special is SpecialDouble) is string {
+        match special {
+            case SpecialDouble.nan: "NaN";
+            case SpecialDouble.infinity: "Infinity";
+            case SpecialDouble.negative_infinity: "-Infinity";
+        }
+    }
+
+    // The type's name as MongoDB's $type operator spells it.
+    type_name(value is Bson) is string {
+        match value {
+            case Bson.double(_): "double";
+            case Bson.special_double(_): "double";
+            case Bson.string(_): "string";
+            case Bson.document(_): "document";
+            case Bson.array(_): "array";
+            case Bson.binary(_): "binData";
+            case Bson.undefined: "undefined";
+            case Bson.object_id(_): "objectId";
+            case Bson.boolean(_): "bool";
+            case Bson.datetime(_): "date";
+            case Bson.null_value: "null";
+            case Bson.regex(_, _): "regex";
+            case Bson.db_pointer(_, _): "dbPointer";
+            case Bson.javascript(_): "javascript";
+            case Bson.symbol(_): "symbol";
+            case Bson.javascript_with_scope(_, _): "javascriptWithScope";
+            case Bson.int32(_): "int";
+            case Bson.timestamp(_, _): "timestamp";
+            case Bson.int64(_): "long";
+            case Bson.decimal128(_): "decimal";
+            case Bson.min_key: "minKey";
+            case Bson.max_key: "maxKey";
+        }
+    }
+}
+
+// One node of a request, in preorder.
+hidden object BsonNode {
+    has kind, first, second is int;
+    has label, words is string;
+    has number is float;
+    has data is @byte;
+
+    BsonNode(
+        kind is int,
+        first is int,
+        second is int,
+        label is string,
+        words is string,
+        number is float,
+        data is @byte
+    ) {
+        self.kind = kind;
+        self.first = first;
+        self.second = second;
+        self.label = label;
+        self.words = words;
+        self.number = number;
+        self.data = data;
+    }
+
+    kind() is int {
+        kind;
+    }
+
+    first() is int {
+        first;
+    }
+
+    second() is int {
+        second;
+    }
+
+    label() is string {
+        label;
+    }
+
+    words() is string {
+        words;
+    }
+
+    number() is float {
+        number;
+    }
+
+    data() is @byte {
+        data;
+    }
+}
+
+// A document as request columns (see src/native.ok), checked on the way:
+// integers in their width's range, timestamps unsigned 32-bit.
+hidden object BsonRequest {
+    has nodes is @BsonNode;
+
+    BsonRequest(document is BsonDocument) {
+        let start is @BsonNode = [];
+        nodes = BsonRequestWriter().value(start, "", "", Bson.document(document));
+    }
+
+    kinds() is @int {
+        nodes.map() -> node {
+            node.kind();
+        };
+    }
+
+    a() is @int {
+        nodes.map() -> node {
+            node.first();
+        };
+    }
+
+    b() is @int {
+        nodes.map() -> node {
+            node.second();
+        };
+    }
+
+    names() is @string {
+        nodes.map() -> node {
+            node.label();
+        };
+    }
+
+    texts() is @string {
+        nodes.map() -> node {
+            node.words();
+        };
+    }
+
+    floats() is @float {
+        nodes.map() -> node {
+            node.number();
+        };
+    }
+
+    blobs() is @@byte {
+        nodes.map() -> node {
+            node.data();
+        };
+    }
+
+    test "requests are preorder columns" {
+        let request = BsonRequest(BsonDocument(
+            BsonField("a", BsonDocument(BsonField("b", Bson.int32(1)))),
+            BsonField("c", [Bson.boolean(true)])
+        ));
+        test.is(request.kinds(), [3, 3, 16, 4, 8]);
+        test.is(request.a(), [2, 1, 1, 1, 1]);
+        test.is(request.names(), ["", "a", "b", "c", ""]);
+        test.is(
+            test.throws(MongoError) {
+                BsonRequest(BsonDocument(BsonField("big", Bson.int32(INT32_MAX + 1))));
+            },
+            MongoError.invalid_argument("big: an int32 is -2^31..2^31-1")
+        );
+        test.is(
+            test.throws(MongoError) {
+                BsonRequest(BsonDocument(BsonField("x", [Bson.int64(INT64_MAX + 1)])));
+            },
+            MongoError.invalid_argument("x.0: an int64 is -2^63..2^63-1")
+        );
+    }
+}
+
+hidden object BsonRequestWriter {
+    BsonRequestWriter();
+
+    // The nodes of value, appended to acc; here is its path for errors
+    // ("a.b.0"), name its field name ("" in arrays).
+    value(acc is @BsonNode, here is string, name is string, value is Bson) is @BsonNode {
+        match value {
+            case Bson.document(inner) {
+                let names = inner.names();
+                let values = inner.values();
+                (0..names.size())
+                    .reduce(acc + [self.node(3, names.size(), 0, name)]) -> all, index {
+                        self.value(
+                            all,
+                            self.joined(here, names[index]),
+                            names[index],
+                            values[index]
+                        );
+                    };
+            }
+            case Bson.array(items): (0..items.size()).reduce(
+                acc + [self.node(4, items.size(), 0, name)]
+            ) -> all, index {
+                self.value(all, self.joined(here, index.string()), "", items[index]);
+            };
+            case Bson.javascript_with_scope(code, scope): self.value(
+                acc + [BsonNode(15, 1, 0, name, code, 0.0, @byte())],
+                here,
+                "",
+                Bson.document(scope)
+            );
+            case _: acc + [self.leaf(here, name, value)];
+        }
+    }
+
+    joined(path is string, name is string) is string {
+        if path == "": name else: path + "." + name;
+    }
+
+    node(kind is int, first is int, second is int, name is string) is BsonNode {
+        BsonNode(kind, first, second, name, "", 0.0, @byte());
+    }
+
+    leaf(path is string, name is string, value is Bson) is BsonNode {
+        match value {
+            case Bson.double(number): BsonNode(1, 0, 0, name, "", number, @byte());
+            case Bson.special_double(special): BsonNode(
+                1,
+                self.special(special),
+                0,
+                name,
+                "",
+                0.0,
+                @byte()
+            );
+            case Bson.string(text): BsonNode(2, 0, 0, name, text, 0.0, @byte());
+            case Bson.binary(data): BsonNode(5, data.subtype(), 0, name, "", 0.0, data.bytes());
+            case Bson.undefined: self.node(6, 0, 0, name);
+            case Bson.object_id(id): BsonNode(7, 0, 0, name, "", 0.0, id.bytes());
+            case Bson.boolean(flag): self.node(8, if flag: 1 else: 0, 0, name);
+            case Bson.datetime(moment): self.node(9, moment.millis(), 0, name);
+            case Bson.null_value: self.node(10, 0, 0, name);
+            case Bson.regex(pattern, options) {
+                confirm !pattern.contains("\u{0}") && !options.contains("\u{0}")
+                    else throw MongoError.invalid_argument(path + ": NUL in a regular expression");
+                BsonNode(11, 0, 0, name, pattern + "\u{0}" + options, 0.0, @byte());
+            }
+            case Bson.db_pointer(namespace, id): BsonNode(
+                12,
+                0,
+                0,
+                name,
+                namespace,
+                0.0,
+                id.bytes()
+            );
+            case Bson.javascript(code): BsonNode(13, 0, 0, name, code, 0.0, @byte());
+            case Bson.symbol(text): BsonNode(14, 0, 0, name, text, 0.0, @byte());
+            case Bson.int32(number) {
+                confirm number >= INT32_MIN && number <= INT32_MAX
+                    else throw MongoError.invalid_argument(path + ": an int32 is -2^31..2^31-1");
+                self.node(16, number, 0, name);
+            }
+            case Bson.timestamp(time, increment) {
+                confirm time >= 0 && time <= UINT32_MAX && increment >= 0 && increment <= UINT32_MAX
+                    else throw MongoError.invalid_argument(
+                        path + ": a timestamp's parts are 0..2^32-1"
+                    );
+                self.node(17, time, increment, name);
+            }
+            case Bson.int64(number) {
+                confirm number >= INT64_MIN && number <= INT64_MAX
+                    else throw MongoError.invalid_argument(path + ": an int64 is -2^63..2^63-1");
+                self.node(18, number, 0, name);
+            }
+            case Bson.decimal128(number): BsonNode(19, 0, 0, name, number.string(), 0.0, @byte());
+            case Bson.min_key: self.node(-1, 0, 0, name);
+            case Bson.max_key: self.node(127, 0, 0, name);
+            case _: throw MongoError.invalid_argument(path + ": not a leaf value");
+        }
+    }
+
+    special(special is SpecialDouble) is int {
+        match special {
+            case SpecialDouble.nan: 1;
+            case SpecialDouble.infinity: 2;
+            case SpecialDouble.negative_infinity: 3;
+        }
+    }
+}
+
+// A reply's columns, breadth first: the children of a container are
+// contiguous, so the tree is built with map over ranges.
+hidden object BsonReplyReader {
+    has ints is @int;
+    has names, texts is @string;
+    has floats is @float;
+    has blobs is @@byte;
+
+    BsonReplyReader(
+        ints is @int,
+        names is @string,
+        texts is @string,
+        floats is @float,
+        blobs is @@byte
+    ) {
+        self.ints = ints;
+        self.names = names;
+        self.texts = texts;
+        self.floats = floats;
+        self.blobs = blobs;
+    }
+
+    document(at is int) is BsonDocument {
+        let first = ints[at * 3 + 1];
+        let count = ints[at * 3 + 2];
+        let fields = first..first + count;
+        BsonDocument(
+            names: fields.map() -> child {
+                names[child];
+            },
+            values: fields.map() -> child {
+                self.node(child);
+            }
+        );
+    }
+
+    node(at is int) is Bson {
+        let a = ints[at * 3 + 1];
+        let b = ints[at * 3 + 2];
+        match ints[at * 3] {
+            case 1: match a {
+                case 0: Bson.double(floats[at]);
+                case 1: Bson.special_double(SpecialDouble.nan);
+                case 2: Bson.special_double(SpecialDouble.infinity);
+                case _: Bson.special_double(SpecialDouble.negative_infinity);
+            };
+            case 2: Bson.string(texts[at]);
+            case 3: Bson.document(self.document(at));
+            case 4: Bson.array((a..a + b).map() -> child {
+                self.node(child);
+            });
+            case 5: Bson.binary(BsonBinary(a, blobs[at]));
+            case 6: Bson.undefined;
+            case 7: Bson.object_id(ObjectId(blobs[at]));
+            case 8: Bson.boolean(a != 0);
+            case 9: Bson.datetime(BsonDateTime(a));
+            case 10: Bson.null_value;
+            case 11 {
+                let parts = texts[at].split("\u{0}");
+                Bson.regex(parts[0], parts[1] else "");
+            }
+            case 12: Bson.db_pointer(texts[at], ObjectId(blobs[at]));
+            case 13: Bson.javascript(texts[at]);
+            case 14: Bson.symbol(texts[at]);
+            case 15: Bson.javascript_with_scope(texts[at], self.document(a));
+            case 16: Bson.int32(a);
+            case 17: Bson.timestamp(a, b);
+            case 18: Bson.int64(a);
+            case 19: Bson.decimal128(Decimal128(texts[at]));
+            case 127: Bson.max_key;
+            case -1: Bson.min_key;
+            case _: throw MongoError.internal("an unknown BSON kind in a reply");
+        }
+    }
+
+    test "replies are breadth first columns" {
+        // {"a": {"b": 1 (int32)}, "c": [true]}
+        let reader = BsonReplyReader(
+            ints: [3, 1, 2, 3, 3, 1, 4, 4, 1, 16, 1, 0, 8, 1, 0],
+            names: ["", "a", "c", "b", ""],
+            texts: ["", "", "", "", ""],
+            floats: [0.0, 0.0, 0.0, 0.0, 0.0],
+            blobs: [@byte(), @byte(), @byte(), @byte(), @byte()]
+        );
+        test.is(
+            reader.document(0),
+            BsonDocument(
+                BsonField("a", BsonDocument(BsonField("b", Bson.int32(1)))),
+                BsonField("c", [Bson.boolean(true)])
+            )
+        );
+    }
+}
+
+// What update_one, update_many and replace_one did.
+object MongoUpdate {
+    has matched, modified is int;
+    has upserted is Maybe<Bson>;
+
+    // The counts the server reported.
+    MongoUpdate(matched is int, modified is int, upserted is Maybe<Bson>) {
+        self.matched = matched;
+        self.modified = modified;
+        self.upserted = upserted;
+    }
+
+    // How many documents matched the filter.
+    matched() is int {
+        matched;
+    }
+
+    // How many of them changed.
+    modified() is int {
+        modified;
+    }
+
+    // The _id of the document an upsert inserted, none when it updated.
+    upserted_id() is Maybe<Bson> {
+        upserted;
+    }
+}
+
+// What a bulk write did: counts, and per write (by index in the request) a
+// document with inserted_id, matched/modified/upserted_id or deleted.
+object MongoBulkResult {
+    has origin is BsonDocument;
+
+    // From the extension's reply.
+    MongoBulkResult(origin is BsonDocument) {
+        self.origin = origin;
+    }
+
+    // How many documents were inserted.
+    inserted() is int {
+        origin.int("inserted");
+    }
+
+    // How many documents matched.
+    matched() is int {
+        origin.int("matched");
+    }
+
+    // How many documents changed.
+    modified() is int {
+        origin.int("modified");
+    }
+
+    // How many documents upserts inserted.
+    upserted() is int {
+        origin.int("upserted");
+    }
+
+    // How many documents were deleted.
+    deleted() is int {
+        origin.int("deleted");
+    }
+
+    // The result of each write that succeeded, in index order.
+    results() is @BsonDocument {
+        origin.list("results").map() -> item {
+            match item {
+                case Bson.document(one): one;
+                case _: BsonDocument();
+            }
+        };
+    }
+}
+
+// What insert_many_report found: which documents went in and which failed.
+object MongoInsertReport {
+    has given is @Bson;
+    has done is @int;
+    has errors is @MongoWriteError;
+    has result is MongoOutcome;
+
+    // What an insert_many did.
+    MongoInsertReport(
+        ids is @Bson,
+        inserted is @int,
+        errors is @MongoWriteError,
+        outcome is MongoOutcome
+    ) {
+        given = ids;
+        done = inserted;
+        self.errors = errors;
+        result = outcome;
+    }
+
+    // The _id of every document, in request order (chosen by the package
+    // when a document had none).
+    ids() is @Bson {
+        given;
+    }
+
+    // The indexes of the documents that went in.
+    inserted() is @int {
+        done;
+    }
+
+    // The failed documents, by index, with the server's codes.
+    write_errors() is @MongoWriteError {
+        errors;
+    }
+
+    // not_applied when every document went in (nothing failed), partial when
+    // some did, applied when all did but the write concern was not confirmed.
+    outcome() is MongoOutcome {
+        result;
+    }
+
+    // Whether every document went in and was confirmed.
+    complete() is bool {
+        errors.size() == 0 && result == MongoOutcome.not_applied;
+    }
+}
+
+// What bulk_write_report found: the result of the writes that went in, and the
+// failed ones.
+object MongoBulkReport {
+    has done is Maybe<MongoBulkResult>;
+    has errors is @MongoWriteError;
+    has result is MongoOutcome;
+
+    // What a bulk write did.
+    MongoBulkReport(
+        done is Maybe<MongoBulkResult>,
+        errors is @MongoWriteError,
+        outcome is MongoOutcome
+    ) {
+        self.done = done;
+        self.errors = errors;
+        result = outcome;
+    }
+
+    // Counts and per-write results of what went in; none when the server
+    // reported none.
+    result() is Maybe<MongoBulkResult> {
+        done;
+    }
+
+    // The failed writes, by index in the request.
+    write_errors() is @MongoWriteError {
+        errors;
+    }
+
+    // not_applied when nothing failed, partial or applied otherwise.
+    outcome() is MongoOutcome {
+        result;
+    }
+
+    // Whether every write went in and was confirmed.
+    complete() is bool {
+        errors.size() == 0 && result == MongoOutcome.not_applied;
+    }
+}
+
+// How the client authenticates. With the default the server negotiates
+// SCRAM-SHA-256 or SCRAM-SHA-1.
+enum MongoMechanism = (
+    // SCRAM-SHA-256 or SCRAM-SHA-1, as the server offers.
+    negotiated,
+    // SCRAM-SHA-256.
+    scram_sha_256,
+    // SCRAM-SHA-1.
+    scram_sha_1,
+    // MONGODB-X509: the TLS client certificate is the identity.
+    x509,
+    // PLAIN (LDAP proxy authentication; the password crosses TLS in clear).
+    plain
+);
+
+// Who connects. The password is sent only to the authentication mechanism
+// and never appears in errors.
+object MongoCredentials {
+    has user, source is string;
+    has password is @SecretBytes;
+    has mechanism is MongoMechanism;
+    has given is bool;
+
+    // No credentials besides those in the connection string.
+    MongoCredentials() {
+        user = "";
+        source = "";
+        password = [];
+        mechanism = MongoMechanism.negotiated;
+        given = false;
+    }
+
+    // user with password, authenticated against source (the database that
+    // holds the user, admin by default).
+    MongoCredentials(
+        user is string,
+        password is SecretBytes,
+        source is string = "admin",
+        mechanism is MongoMechanism = MongoMechanism.negotiated
+    ) {
+        self.user = user;
+        self.source = source;
+        self.password = [password];
+        self.mechanism = mechanism;
+        given = true;
+    }
+
+    // A mechanism without a password: MongoMechanism.x509, whose identity is
+    // the TLS client certificate (MongoTls.certificate).
+    MongoCredentials(mechanism is MongoMechanism) {
+        user = "";
+        source = "";
+        password = [];
+        self.mechanism = mechanism;
+        given = true;
+    }
+
+    // The settings as the extension reads them, and the password.
+    cap Wire {
+        // user, source and mechanism, when given.
+        fields is @BsonField {
+            let named = match mechanism {
+                case MongoMechanism.negotiated: "";
+                case MongoMechanism.scram_sha_256: "SCRAM-SHA-256";
+                case MongoMechanism.scram_sha_1: "SCRAM-SHA-1";
+                case MongoMechanism.x509: "MONGODB-X509";
+                case MongoMechanism.plain: "PLAIN";
+            };
+            let user_field = if user == "": MongoFields().nothing() else: [BsonField("user", user)];
+            let source_field = if source == "": MongoFields().nothing() else: [
+                BsonField("source", source)
+            ];
+            let mechanism_field = if named == "": MongoFields().nothing() else: [
+                BsonField("mechanism", named)
+            ];
+            if given: user_field + source_field + mechanism_field else: MongoFields().nothing();
+        }
+
+        // The password bytes, none without a password.
+        secret is Maybe<@byte> {
+            if password.size() == 0: Maybe<@byte>.none else: Maybe.some(password[0].export_bytes());
+        }
+    }
+}
+
+// TLS. The driver verifies the server's certificate chain and host name;
+// there is no mode without verification. TLS runs in the extension (rustls),
+// not through Okkama's net/tls.
+object MongoTls {
+    has mode, authority, certificate is string;
+
+    // As the connection string says (tls=true, or always for mongodb+srv).
+    MongoTls() {
+        mode = "default";
+        authority = "";
+        certificate = "";
+    }
+
+    // TLS on: the server must present a chain to a root in the PEM file
+    // authority ("" for the bundled Mozilla roots). certificate is a PEM file
+    // with the client certificate and its key, for X.509 authentication or a
+    // server that requires client certificates.
+    MongoTls(authority is string, certificate is string = "") {
+        mode = "enabled";
+        self.authority = authority;
+        self.certificate = certificate;
+    }
+
+    // TLS on with the bundled Mozilla roots (true), or off (false).
+    MongoTls(enabled is bool) {
+        mode = if enabled: "enabled" else: "disabled";
+        authority = "";
+        certificate = "";
+    }
+
+    // The settings as the extension reads them.
+    cap Wire {
+        // {mode, ca_file, certificate_key_file}.
+        document is BsonDocument {
+            let ca = if authority == "": MongoFields().nothing() else: [
+                BsonField("ca_file", authority)
+            ];
+            let cert = if certificate == "": MongoFields().nothing() else: [
+                BsonField("certificate_key_file", certificate)
+            ];
+            BsonDocument([BsonField("mode", mode)] + ca + cert);
+        }
+    }
+}
+
+// Where reads go.
+enum MongoReadPreference = (
+    // The primary only.
+    primary,
+    // The primary, or a secondary when there is none.
+    primary_preferred,
+    // A secondary only.
+    secondary,
+    // A secondary, or the primary when there is none.
+    secondary_preferred,
+    // The member with the lowest latency.
+    nearest
+);
+
+// Which data reads see.
+enum MongoReadConcern = (
+    // The member's most recent data, which may be rolled back.
+    local,
+    // As local, without sharding checks.
+    available,
+    // Data acknowledged by a majority, which is not rolled back.
+    majority,
+    // Majority data that reflects every write acknowledged before the read.
+    linearizable,
+    // One point-in-time view of majority data (in transactions).
+    snapshot
+);
+
+// How many members must confirm a write: nodes (a count) or a tag such as
+// "majority"; journal waits for the on-disk journal; timeout bounds the
+// wait on the server (0: none).
+object MongoWriteConcern {
+    has w is Bson;
+    has journal is bool;
+    has timeout is Duration;
+
+    // w: "majority" or a replica set tag.
+    MongoWriteConcern(
+        tag is string = "majority",
+        journal is bool = false,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) {
+        w = Bson.string(tag);
+        self.journal = journal;
+        self.timeout = timeout;
+    }
+
+    // w: a number of members (0 is unacknowledged: the outcome of every
+    // write is then unknown to the program).
+    MongoWriteConcern(
+        nodes is int,
+        journal is bool = false,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) {
+        confirm nodes >= 0 && nodes <= INT32_MAX
+            else throw MongoError.invalid_argument("w must be 0..2^31-1");
+        w = Bson.int64(nodes);
+        self.journal = journal;
+        self.timeout = timeout;
+    }
+
+    // The settings as the extension reads them.
+    cap Wire {
+        // {w, journal, timeout_ms}.
+        document is BsonDocument {
+            let j = if journal: [BsonField("journal", true)] else: MongoFields().nothing();
+            let ms = MongoMillis(timeout).count();
+            let t = if ms > 0: [BsonField("timeout_ms", ms)] else: MongoFields().nothing();
+            BsonDocument([BsonField("w", w)] + j + t);
+        }
+    }
+}
+
+// Client-wide options. A zero Duration means "none" for operation_timeout.
+object MongoOptions {
+    has app_name is string;
+    has connect_timeout, server_selection_timeout, operation_timeout, close_timeout is Duration;
+    has max_pool_size, min_pool_size, batch is int;
+    has retry_writes, retry_reads, server_messages is bool;
+    has read_preference is Maybe<MongoReadPreference>;
+    has read_concern is Maybe<MongoReadConcern>;
+    has write_concern is Maybe<MongoWriteConcern>;
+
+    // - app_name: shown in the server's logs and currentOp.
+    // - connect_timeout: one TCP+TLS connect; server_selection_timeout: how
+    //   long an operation waits for a suitable server.
+    // - operation_timeout: the client-side deadline of every call (0: none).
+    //   A read past it is dropped (the server stops it); a write past it has
+    //   an unknown outcome and is stopped on the server (killOp).
+    // - close_timeout: how long shutdown() waits for the driver.
+    // - max_pool_size, min_pool_size: connections per server (the driver's
+    //   pool).
+    // - batch: documents per cursor read (101 is the server's first batch).
+    // - retry_writes: off by default, so that nothing is sent twice by the
+    //   package. On: the driver resends a retryable write once after a
+    //   network error; the server deduplicates it by session and transaction
+    //   number, on replica sets and sharded clusters.
+    // - retry_reads: the driver retries a read once after a network error.
+    // - server_messages: add the server's error text (it can quote values) to
+    //   error messages.
+    // - read_preference, read_concern, write_concern: none leaves the
+    //   connection string's or the server's default.
+    MongoOptions(
+        app_name is string = "",
+        connect_timeout is Duration = Duration(seconds: 10.rat()),
+        server_selection_timeout is Duration = Duration(seconds: 30.rat()),
+        operation_timeout is Duration = Duration(seconds: 30.rat()),
+        close_timeout is Duration = Duration(seconds: 5.rat()),
+        max_pool_size is int = 10,
+        min_pool_size is int = 0,
+        batch is int = 101,
+        retry_writes is bool = false,
+        retry_reads is bool = true,
+        server_messages is bool = false,
+        read_preference is Maybe<MongoReadPreference> = Maybe<MongoReadPreference>.none,
+        read_concern is Maybe<MongoReadConcern> = Maybe<MongoReadConcern>.none,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none
+    ) {
+        confirm max_pool_size >= 1 && min_pool_size >= 0 && min_pool_size <= max_pool_size
+            else throw MongoError.config(
+                "pool sizes must satisfy 0 <= min_pool_size <= max_pool_size, max_pool_size >= 1"
+            );
+        confirm batch >= 1 && batch <= 100000
+            else throw MongoError.config("batch must be 1..100000");
+        self.app_name = app_name;
+        self.connect_timeout = connect_timeout;
+        self.server_selection_timeout = server_selection_timeout;
+        self.operation_timeout = operation_timeout;
+        self.close_timeout = close_timeout;
+        self.max_pool_size = max_pool_size;
+        self.min_pool_size = min_pool_size;
+        self.batch = batch;
+        self.retry_writes = retry_writes;
+        self.retry_reads = retry_reads;
+        self.server_messages = server_messages;
+        self.read_preference = read_preference;
+        self.read_concern = read_concern;
+        self.write_concern = write_concern;
+    }
+
+    // The settings as the extension reads them, and the cursor batch.
+    cap Wire {
+        // Documents per cursor read.
+        batch is int {
+            batch;
+        }
+
+        // The client settings.
+        fields is @BsonField {
+            let name = if app_name == "": MongoFields().nothing() else: [
+                BsonField("app_name", app_name)
+            ];
+            let preference = match read_preference {
+                case Maybe.some(mode): [
+                    BsonField("read_preference", MongoNames().preference(mode))
+                ];
+                case Maybe.none: MongoFields().nothing();
+            };
+            let concern = match read_concern {
+                case Maybe.some(level): [BsonField("read_concern", MongoNames().concern(level))];
+                case Maybe.none: MongoFields().nothing();
+            };
+            let write = match write_concern {
+                case Maybe.some(w): [BsonField("write_concern", w::Wire::document)];
+                case Maybe.none: MongoFields().nothing();
+            };
+            let durations = [
+                BsonField("connect_timeout_ms", MongoMillis(connect_timeout).count()),
+                BsonField(
+                    "server_selection_timeout_ms",
+                    MongoMillis(server_selection_timeout).count()
+                ),
+                BsonField("operation_timeout_ms", MongoMillis(operation_timeout).count()),
+                BsonField("close_timeout_ms", MongoMillis(close_timeout).count()),
+                BsonField("max_pool_size", max_pool_size),
+                BsonField("min_pool_size", min_pool_size),
+                BsonField("retry_writes", retry_writes),
+                BsonField("retry_reads", retry_reads),
+                BsonField("server_messages", server_messages)
+            ];
+            name + durations + preference + concern + write;
+        }
+    }
+}
+
+// The names the extension takes for read preferences and concerns.
+hidden object MongoNames {
+    MongoNames();
+
+    preference(mode is MongoReadPreference) is string {
+        match mode {
+            case MongoReadPreference.primary: "primary";
+            case MongoReadPreference.primary_preferred: "primaryPreferred";
+            case MongoReadPreference.secondary: "secondary";
+            case MongoReadPreference.secondary_preferred: "secondaryPreferred";
+            case MongoReadPreference.nearest: "nearest";
+        }
+    }
+
+    concern(level is MongoReadConcern) is string {
+        match level {
+            case MongoReadConcern.local: "local";
+            case MongoReadConcern.available: "available";
+            case MongoReadConcern.majority: "majority";
+            case MongoReadConcern.linearizable: "linearizable";
+            case MongoReadConcern.snapshot: "snapshot";
+        }
+    }
+}
+
+// A duration as whole milliseconds, rounded up; 0 for zero or negative.
+hidden object MongoMillis {
+    has duration is Duration;
+
+    MongoMillis(duration is Duration) {
+        self.duration = duration;
+    }
+
+    count() is int {
+        let nanos = duration.nanoseconds();
+        if nanos <= 0 {
+            return 0;
+        }
+        int((nanos + 999999) / 1000000);
+    }
+
+    test "milliseconds round up" {
+        test.is(MongoMillis(Duration(seconds: rat(1000001, 1000000000))).count(), 2);
+        test.is(MongoMillis(Duration(seconds: rat(3, 2))).count(), 1500);
+        test.is(MongoMillis(Duration(seconds: 0.rat())).count(), 0);
+        test.is(MongoMillis(Duration(seconds: -1.rat())).count(), 0);
+    }
+}
+
+// A MongoDB deployment and how to reach it. Nothing connects here; client()
+// makes the client.
+//
+// uri is a MongoDB connection string: mongodb://host:port/?replicaSet=rs0, or
+// mongodb+srv://cluster.example.net (resolved through DNS SRV and TXT
+// records). Credentials may be in it, but are better given as
+// MongoCredentials, so that the password stays a SecretBytes.
+object Mongo {
+    has uri is string;
+    has credentials is MongoCredentials;
+    has tls is MongoTls;
+    has options is MongoOptions;
+
+    // The deployment at uri.
+    Mongo(
+        uri is string,
+        credentials is MongoCredentials = MongoCredentials(),
+        tls is MongoTls = MongoTls(),
+        options is MongoOptions = MongoOptions()
+    ) {
+        self.uri = uri;
+        self.credentials = credentials;
+        self.tls = tls;
+        self.options = options;
+    }
+
+    // The client. It connects in the background: a wrong address or password
+    // shows at the first operation (or ping()), as connect or auth.
+    async client() is MongoClient {
+        let settings = BsonDocument(
+            [BsonField("uri", uri), BsonField("tls", tls::Wire::document)] +
+                credentials::Wire::fields + options::Wire::fields
+        );
+        let request = BsonRequest(settings);
+        let state = try {
+            await mn.connect(
+                request.kinds(),
+                request.a(),
+                request.b(),
+                request.names(),
+                request.texts(),
+                request.floats(),
+                request.blobs(),
+                credentials::Wire::secret
+            );
+        }
+        catch failure is NativeFailure {
+            throw MongoNativeFailure(failure).error();
+        };
+        MongoClient(state: state, batch: options::Wire::batch);
+    }
+}
+
+// Sends one request and reads its reply, through a session or not.
+hidden object MongoCall {
+    has client is mn.Client;
+    has session is Maybe<mn.Session>;
+
+    MongoCall(client is mn.Client, session is Maybe<mn.Session>) {
+        self.client = client;
+        self.session = session;
+    }
+
+    async reply(op is string, request is BsonDocument) is mn.Reply {
+        let columns = BsonRequest(request);
+        try {
+            match session {
+                case Maybe.some(open): await mn.call_in(
+                    open,
+                    op,
+                    columns.kinds(),
+                    columns.a(),
+                    columns.b(),
+                    columns.names(),
+                    columns.texts(),
+                    columns.floats(),
+                    columns.blobs()
+                );
+                case Maybe.none: await mn.call(
+                    client,
+                    op,
+                    columns.kinds(),
+                    columns.a(),
+                    columns.b(),
+                    columns.names(),
+                    columns.texts(),
+                    columns.floats(),
+                    columns.blobs()
+                );
+            }
+        }
+        catch failure is NativeFailure {
+            throw MongoNativeFailure(failure).error();
+        }
+    }
+
+    // The reply document; its error as a MongoError.
+    async run(op is string, request is BsonDocument) is BsonDocument {
+        let answer = MongoAnswer(await self.reply(op, request));
+        answer.checked();
+    }
+
+    // The reply document, errors included ({error: {...}}).
+    async raw(op is string, request is BsonDocument) is BsonDocument {
+        MongoAnswer(await self.reply(op, request)).document();
+    }
+
+    // A cursor of find, aggregate.
+    async cursor(op is string, request is BsonDocument, batch is int) is MongoCursor {
+        let answer = MongoAnswer(await self.reply(op, request));
+        answer.checked();
+        MongoCursor(state: answer.cursor(), batch: batch);
+    }
+}
+
+// A reply state, read once and released when this goes out of scope.
+hidden object MongoAnswer {
+    has state is mn.Reply;
+    has content is BsonDocument;
+
+    MongoAnswer(state is mn.Reply) {
+        self.state = state;
+        content = BsonReplyReader(
+            ints: mn.reply_ints(state),
+            names: mn.reply_names(state),
+            texts: mn.reply_texts(state),
+            floats: mn.reply_floats(state),
+            blobs: mn.reply_blobs(state)
+        ).document(0);
+    }
+
+    destroy {
+        mn.reply_release(state);
+    }
+
+    document() is BsonDocument {
+        content;
+    }
+
+    checked() is BsonDocument {
+        match content.maybe("error") {
+            case Maybe.some(Bson.document(error)): throw MongoFailure(error).error();
+            case _: content;
+        }
+    }
+
+    cursor() is mn.Cursor {
+        try {
+            mn.reply_cursor(state);
+        }
+        catch failure is NativeFailure {
+            throw MongoNativeFailure(failure).error();
+        }
+    }
+}
+
+// The optional fields of a request: present only when set.
+hidden object MongoFields {
+    MongoFields();
+
+    nothing() is @BsonField {
+        let empty is @BsonField = [];
+        empty;
+    }
+
+    document(name is string, value is BsonDocument) is @BsonField {
+        if value.size() == 0: MongoFields().nothing() else: [BsonField(name, value)];
+    }
+
+    count(name is string, value is int) is @BsonField {
+        if value > 0: [BsonField(name, value)] else: MongoFields().nothing();
+    }
+
+    millis(name is string, value is Duration) is @BsonField {
+        self.count(name, MongoMillis(value).count());
+    }
+
+    text(name is string, value is string) is @BsonField {
+        if value == "": MongoFields().nothing() else: [BsonField(name, value)];
+    }
+
+    concern(value is Maybe<MongoWriteConcern>) is @BsonField {
+        match value {
+            case Maybe.some(w): [BsonField("write_concern", w::Wire::document)];
+            case Maybe.none: MongoFields().nothing();
+        }
+    }
+
+    preference(value is Maybe<MongoReadPreference>) is @BsonField {
+        match value {
+            case Maybe.some(mode): [BsonField("read_preference", MongoNames().preference(mode))];
+            case Maybe.none: MongoFields().nothing();
+        }
+    }
+
+    pipeline(stages is @BsonDocument) is Bson {
+        Bson.array(stages.map() -> stage {
+            Bson.document(stage);
+        });
+    }
+
+    documents(reply is BsonDocument, name is string) is @BsonDocument {
+        reply.list(name).map() -> item {
+            match item {
+                case Bson.document(one): one;
+                case _: throw MongoError.internal("a reply list holds a non-document");
+            }
+        };
+    }
+
+    update(reply is BsonDocument) is MongoUpdate {
+        MongoUpdate(
+            matched: reply.int("matched"),
+            modified: reply.int("modified"),
+            upserted: reply.maybe("upserted_id")
+        );
+    }
+
+    found(reply is BsonDocument) is Maybe<BsonDocument> {
+        match reply.maybe("document") {
+            case Maybe.some(Bson.document(one)): Maybe.some(one);
+            case _: Maybe<BsonDocument>.none;
+        }
+    }
+}
+
+// A connected client: the driver's connection pool, shared by every database,
+// collection, cursor and session made from it, and safe to use from many
+// tasks at once. close() (or the end of its scope) releases it.
+object MongoClient does Closing {
+    has state is mn.Client;
+    has batch is int;
+    has open is Atomic<bool>;
+
+    // Adopts a native client; use Mongo.client().
+    MongoClient(state is mn.Client, batch is int) {
+        self.state = state;
+        self.batch = batch;
+        open = Atomic(true);
+    }
+
+    destroy {
+        self.close();
+    }
+
+    // The database name (nothing is sent).
+    database(name is string) is MongoDatabase {
+        MongoDatabase(client: state, name: name, session: Maybe<mn.Session>.none, batch: batch);
+    }
+
+    // Waits for a suitable server and runs ping: connect, auth or timeout
+    // when the deployment cannot be reached.
+    async ping() is void {
+        await MongoCall(state, Maybe<mn.Session>.none).run("ping", BsonDocument());
+    }
+
+    // The names of the databases the user may list.
+    async database_names() is @string {
+        let reply = await MongoCall(state, Maybe<mn.Session>.none).run(
+            "database_names",
+            BsonDocument()
+        );
+        MongoStrings(reply.list("names")).all();
+    }
+
+    // A session for causally consistent reads and for transactions. End it
+    // with close() (or the end of its scope).
+    async session(causal_consistency is bool = true) is MongoSession {
+        let request = BsonRequest(
+            BsonDocument(BsonField("causal_consistency", causal_consistency))
+        );
+        let opened = try {
+            await mn.session_start(
+                state,
+                request.kinds(),
+                request.a(),
+                request.b(),
+                request.names(),
+                request.texts(),
+                request.floats(),
+                request.blobs()
+            );
+        }
+        catch failure is NativeFailure {
+            throw MongoNativeFailure(failure).error();
+        };
+        MongoSession(client: state, state: opened, batch: batch);
+    }
+
+    // Runs writes on any collections as one bulkWrite command (MongoDB 8.0
+    // or newer). ordered stops at the first failure; unordered runs every
+    // write. Throws MongoError.write when any write failed; see
+    // bulk_write_report for each write's fate.
+    async bulk_write(
+        writes is @MongoWrite,
+        ordered is bool = true,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none
+    ) is MongoBulkResult {
+        MongoBulk(MongoCall(state, Maybe<mn.Session>.none)).result(
+            await MongoBulk(MongoCall(state, Maybe<mn.Session>.none)).run(
+                writes,
+                ordered,
+                write_concern
+            )
+        );
+    }
+
+    // The same, but write errors come back in the report instead of being
+    // thrown; other failures are still thrown.
+    async bulk_write_report(
+        writes is @MongoWrite,
+        ordered is bool = true,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none
+    ) is MongoBulkReport {
+        let call = MongoCall(state, Maybe<mn.Session>.none);
+        MongoBulk(call).report(await MongoBulk(call).run(writes, ordered, write_concern));
+    }
+
+    // How many writes whose callers gave up (timeout, cancellation) the client
+    // stopped on the server with killOp.
+    interrupts() is int {
+        if !open.value() {
+            return 0;
+        }
+        try {
+            mn.client_interrupts(state);
+        }
+        catch failure is NativeFailure {
+            0;
+        }
+    }
+
+    // Whether close() or shutdown() was called.
+    closed() is bool {
+        !open.value();
+    }
+
+    // Closes the client at once: later calls throw closed; the driver ends
+    // its sessions, kills dropped cursors and closes its connections in the
+    // background. Calls already running finish or fail on their own.
+    close() is void {
+        if open.compare_and_replace(expected: true, revised: false) {
+            mn.client_release(state);
+        }
+    }
+
+    // Closes the client and waits (at most MongoOptions.close_timeout) for
+    // the driver to end its sessions, kill cursors and close connections.
+    async shutdown() is void {
+        if open.compare_and_replace(expected: true, revised: false) {
+            try {
+                await mn.close(state);
+            }
+            catch failure is NativeFailure {
+                // Already released: nothing left to wait for.
+            }
+            mn.client_release(state);
+        }
+    }
+}
+
+// A database (nothing is sent until an operation runs).
+object MongoDatabase {
+    has client is mn.Client;
+    has label is string;
+    has session is Maybe<mn.Session>;
+    has batch is int;
+
+    // Use MongoClient.database() or MongoSession.database().
+    MongoDatabase(client is mn.Client, name is string, session is Maybe<mn.Session>, batch is int) {
+        self.client = client;
+        label = name;
+        self.session = session;
+        self.batch = batch;
+    }
+
+    // Its name.
+    name() is string {
+        label;
+    }
+
+    // A collection of this database.
+    collection(name is string) is MongoCollection {
+        MongoCollection(
+            client: client,
+            database: label,
+            name: name,
+            session: session,
+            batch: batch
+        );
+    }
+
+    // Runs a database command as written ({"ping": 1}, {"serverStatus": 1},
+    // ...) and gives the server's whole reply. Its outcome on failure is
+    // unknown unless the command only reads.
+    async command(
+        command is BsonDocument,
+        read_preference is Maybe<MongoReadPreference> = Maybe<MongoReadPreference>.none
+    ) is BsonDocument {
+        let request = BsonDocument(
+            [BsonField("db", label), BsonField("command", command)] + MongoFields().preference(
+                read_preference
+            )
+        );
+        (await MongoCall(client, session).run("command", request)).document("reply");
+    }
+
+    // A cursor over a pipeline that runs on the database itself rather than
+    // on a collection: one that starts with $currentOp, $documents or
+    // $listLocalSessions.
+    async aggregate(
+        pipeline is @BsonDocument,
+        batch_size is int = 0,
+        max_time is Duration = Duration(seconds: 0.rat()),
+        comment is string = "",
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoCursor {
+        let request = BsonDocument(
+            [BsonField("db", label), BsonField("pipeline", MongoFields().pipeline(pipeline))] +
+                MongoFields().count("batch_size", batch_size) + MongoFields().millis(
+                    "max_time_ms",
+                    max_time
+                ) +
+                MongoFields().text("comment", comment) + MongoFields().millis("timeout_ms", timeout)
+        );
+        await MongoCall(client, session).cursor(
+            "aggregate",
+            request,
+            if batch_size > 0: batch_size else: batch
+        );
+    }
+
+    // The names of its collections.
+    async collection_names() is @string {
+        let reply = await MongoCall(client, session).run(
+            "collection_names",
+            BsonDocument(BsonField("db", label))
+        );
+        MongoStrings(reply.list("names")).all();
+    }
+
+    // Creates a collection explicitly (inserts create one implicitly).
+    async create_collection(name is string) is void {
+        await MongoCall(client, session).run(
+            "create_collection",
+            BsonDocument(BsonField("db", label), BsonField("collection", name))
+        );
+    }
+
+    // Drops the database.
+    async drop() is void {
+        await MongoCall(client, session).run("drop_database", BsonDocument(BsonField("db", label)));
+    }
+}
+
+// Strings of a reply list.
+hidden object MongoStrings {
+    has items is @Bson;
+
+    MongoStrings(items is @Bson) {
+        self.items = items;
+    }
+
+    all() is @string {
+        items.map() -> item {
+            match item {
+                case Bson.string(text): text;
+                case _: throw MongoError.internal("a reply list holds a non-string");
+            }
+        };
+    }
+}
+
+// A collection. Every operation may take a timeout (a client-side deadline
+// for this call instead of MongoOptions.operation_timeout); writes may take a
+// write concern. through(session) runs the same operations in a session.
+object MongoCollection {
+    has client is mn.Client;
+    has database, label is string;
+    has session is Maybe<mn.Session>;
+    has batch is int;
+
+    // Use MongoDatabase.collection().
+    MongoCollection(
+        client is mn.Client,
+        database is string,
+        name is string,
+        session is Maybe<mn.Session>,
+        batch is int
+    ) {
+        self.client = client;
+        self.database = database;
+        label = name;
+        self.session = session;
+        self.batch = batch;
+    }
+
+    // Its name.
+    name() is string {
+        label;
+    }
+
+    // Its database's name.
+    database_name() is string {
+        database;
+    }
+
+    // The same collection, its operations run in session (and in its
+    // transaction, when one is open).
+    through(session is MongoSession) is MongoCollection {
+        MongoCollection(
+            client: client,
+            database: database,
+            name: label,
+            session: Maybe.some(session::Wire::state),
+            batch: batch
+        );
+    }
+
+    hidden namespace() is @BsonField {
+        [BsonField("db", database), BsonField("collection", label)];
+    }
+
+    hidden call() is MongoCall {
+        MongoCall(client, session);
+    }
+
+    // Inserts one document and gives its _id. A document without _id gets a
+    // new ObjectId first (set _id yourself to be able to look it up after an
+    // unknown outcome).
+    async insert_one(
+        document is BsonDocument,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is Bson {
+        let request = BsonDocument(
+            self.namespace() + [BsonField("document", document)] + MongoFields().concern(
+                write_concern
+            ) +
+                MongoFields().millis("timeout_ms", timeout)
+        );
+        (await self.call().run("insert_one", request)).get("id");
+    }
+
+    // Inserts documents and gives their _ids in order. ordered stops at the
+    // first failure. Any failure throws MongoError.write (outcome partial);
+    // insert_many_report says which documents went in.
+    async insert_many(
+        documents is @BsonDocument,
+        ordered is bool = true,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is @Bson {
+        let reply = await self.call().run(
+            "insert_many",
+            self.many(documents, ordered, write_concern, timeout)
+        );
+        reply.list("ids");
+    }
+
+    // Inserts documents and reports which went in and which failed; only
+    // failures other than write errors are thrown.
+    async insert_many_report(
+        documents is @BsonDocument,
+        ordered is bool = true,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoInsertReport {
+        let reply = await self.call().raw(
+            "insert_many",
+            self.many(documents, ordered, write_concern, timeout)
+        );
+        match reply.maybe("error") {
+            case Maybe.some(Bson.document(error)) {
+                let failure = MongoFailure(error);
+                confirm failure.kind() == "write" else throw failure.error();
+                let details = failure.details();
+                let inserted = (details.maybe("inserted") else Bson.array([]));
+                let indexes = match inserted {
+                    case Bson.array(items): items.map() -> item {
+                        match item {
+                            case Bson.int64(index): index;
+                            case Bson.int32(index): index;
+                            case _: -1;
+                        }
+                    };
+                    case _: @int();
+                };
+                MongoInsertReport(
+                    ids: details.list("ids"),
+                    inserted: indexes,
+                    errors: failure.write_errors(),
+                    outcome: failure.outcome()
+                );
+            }
+            else {
+                let ids = reply.list("ids");
+                MongoInsertReport(
+                    ids: ids,
+                    inserted: [0..ids.size()],
+                    errors: [],
+                    outcome: MongoOutcome.not_applied
+                );
+            }
+        }
+    }
+
+    hidden many(
+        documents is @BsonDocument,
+        ordered is bool,
+        write_concern is Maybe<MongoWriteConcern>,
+        timeout is Duration
+    ) is BsonDocument {
+        confirm documents.size() > 0
+            else throw MongoError.invalid_argument("insert_many needs at least one document");
+        BsonDocument(
+            self.namespace() +
+                [
+                    BsonField("documents", MongoFields().pipeline(documents)),
+                    BsonField("ordered", ordered)
+                ] +
+                MongoFields().concern(write_concern) + MongoFields().millis("timeout_ms", timeout)
+        );
+    }
+
+    // The first document that matches filter (in sort order), none when no
+    // document matches.
+    async find_one(
+        filter is BsonDocument = BsonDocument(),
+        projection is BsonDocument = BsonDocument(),
+        sort is BsonDocument = BsonDocument(),
+        skip is int = 0,
+        max_time is Duration = Duration(seconds: 0.rat()),
+        comment is string = "",
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is Maybe<BsonDocument> {
+        let request = BsonDocument(
+            self.namespace() + [BsonField("filter", filter)] + MongoFields().document(
+                "projection",
+                projection
+            ) +
+                MongoFields().document("sort", sort) + MongoFields().count("skip", skip) +
+                MongoFields().millis("max_time_ms", max_time) + MongoFields().text(
+                    "comment",
+                    comment
+                ) +
+                MongoFields().millis("timeout_ms", timeout)
+        );
+        MongoFields().found(await self.call().run("find_one", request));
+    }
+
+    // A cursor over the documents that match filter. limit 0 is no limit;
+    // batch_size is the server's batch (0: the server's default); max_time
+    // bounds the query on the server (0: none). Close the cursor (or let its
+    // scope end) to free it on the server early.
+    async find(
+        filter is BsonDocument = BsonDocument(),
+        projection is BsonDocument = BsonDocument(),
+        sort is BsonDocument = BsonDocument(),
+        skip is int = 0,
+        limit is int = 0,
+        batch_size is int = 0,
+        max_time is Duration = Duration(seconds: 0.rat()),
+        comment is string = "",
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoCursor {
+        let request = BsonDocument(
+            self.namespace() + [BsonField("filter", filter)] + MongoFields().document(
+                "projection",
+                projection
+            ) +
+                MongoFields().document("sort", sort) + MongoFields().count("skip", skip) +
+                MongoFields().count("limit", limit) + MongoFields()
+                .count("batch_size", batch_size) +
+                MongoFields().millis("max_time_ms", max_time) + MongoFields().text(
+                    "comment",
+                    comment
+                ) +
+                MongoFields().millis("timeout_ms", timeout)
+        );
+        await self.call().cursor("find", request, if batch_size > 0: batch_size else: batch);
+    }
+
+    // A cursor over the results of an aggregation pipeline. A pipeline that
+    // ends in $out or $merge writes, and its failure leaves the outcome
+    // unknown.
+    async aggregate(
+        pipeline is @BsonDocument,
+        batch_size is int = 0,
+        max_time is Duration = Duration(seconds: 0.rat()),
+        allow_disk_use is bool = false,
+        comment is string = "",
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoCursor {
+        let disk = if allow_disk_use: [
+            BsonField("allow_disk_use", true)
+        ] else: MongoFields().nothing();
+        let request = BsonDocument(
+            self.namespace() + [BsonField("pipeline", MongoFields().pipeline(pipeline))] +
+                MongoFields().count("batch_size", batch_size) + MongoFields().millis(
+                    "max_time_ms",
+                    max_time
+                ) +
+                disk + MongoFields().text("comment", comment) + MongoFields().millis(
+                    "timeout_ms",
+                    timeout
+                )
+        );
+        await self.call().cursor("aggregate", request, if batch_size > 0: batch_size else: batch);
+    }
+
+    // Applies update (operators such as {"$set": ...}) to the first matching
+    // document; upsert inserts one when none matches.
+    async update_one(
+        filter is BsonDocument,
+        update is BsonDocument,
+        upsert is bool = false,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoUpdate {
+        await self.updated(
+            "update_one",
+            filter,
+            Bson.document(update),
+            upsert,
+            write_concern,
+            timeout
+        );
+    }
+
+    // The same with an aggregation pipeline as the update.
+    async update_one(
+        filter is BsonDocument,
+        pipeline is @BsonDocument,
+        upsert is bool = false,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoUpdate {
+        await self.updated(
+            "update_one",
+            filter,
+            MongoFields().pipeline(pipeline),
+            upsert,
+            write_concern,
+            timeout
+        );
+    }
+
+    // Applies update to every matching document. A failure part way leaves
+    // some documents updated (outcome unknown).
+    async update_many(
+        filter is BsonDocument,
+        update is BsonDocument,
+        upsert is bool = false,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoUpdate {
+        await self.updated(
+            "update_many",
+            filter,
+            Bson.document(update),
+            upsert,
+            write_concern,
+            timeout
+        );
+    }
+
+    // The same with an aggregation pipeline as the update.
+    async update_many(
+        filter is BsonDocument,
+        pipeline is @BsonDocument,
+        upsert is bool = false,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoUpdate {
+        await self.updated(
+            "update_many",
+            filter,
+            MongoFields().pipeline(pipeline),
+            upsert,
+            write_concern,
+            timeout
+        );
+    }
+
+    hidden async updated(
+        op is string,
+        filter is BsonDocument,
+        update is Bson,
+        upsert is bool,
+        write_concern is Maybe<MongoWriteConcern>,
+        timeout is Duration
+    ) is MongoUpdate {
+        let request = BsonDocument(
+            self.namespace() +
+                [
+                    BsonField("filter", filter),
+                    BsonField("update", update),
+                    BsonField("upsert", upsert)
+                ] +
+                MongoFields().concern(write_concern) + MongoFields().millis("timeout_ms", timeout)
+        );
+        MongoFields().update(await self.call().run(op, request));
+    }
+
+    // Replaces the first matching document with replacement (its _id stays).
+    async replace_one(
+        filter is BsonDocument,
+        replacement is BsonDocument,
+        upsert is bool = false,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is MongoUpdate {
+        let request = BsonDocument(
+            self.namespace() +
+                [
+                    BsonField("filter", filter),
+                    BsonField("replacement", replacement),
+                    BsonField("upsert", upsert)
+                ] +
+                MongoFields().concern(write_concern) + MongoFields().millis("timeout_ms", timeout)
+        );
+        MongoFields().update(await self.call().run("replace_one", request));
+    }
+
+    // Deletes the first matching document; how many were deleted (0 or 1).
+    async delete_one(
+        filter is BsonDocument,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is int {
+        await self.deleted("delete_one", filter, write_concern, timeout);
+    }
+
+    // Deletes every matching document; how many. A failure part way leaves
+    // some deleted (outcome unknown).
+    async delete_many(
+        filter is BsonDocument,
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is int {
+        await self.deleted("delete_many", filter, write_concern, timeout);
+    }
+
+    hidden async deleted(
+        op is string,
+        filter is BsonDocument,
+        write_concern is Maybe<MongoWriteConcern>,
+        timeout is Duration
+    ) is int {
+        let request = BsonDocument(
+            self.namespace() + [BsonField("filter", filter)] +
+                MongoFields().concern(write_concern) + MongoFields().millis("timeout_ms", timeout)
+        );
+        (await self.call().run(op, request)).int("deleted");
+    }
+
+    // How many documents match filter (exact; skip and limit as in find).
+    async count(
+        filter is BsonDocument = BsonDocument(),
+        skip is int = 0,
+        limit is int = 0,
+        max_time is Duration = Duration(seconds: 0.rat()),
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is int {
+        let request = BsonDocument(
+            self.namespace() + [BsonField("filter", filter)] + MongoFields().count("skip", skip) +
+                MongoFields().count("limit", limit) + MongoFields()
+                .millis("max_time_ms", max_time) +
+                MongoFields().millis("timeout_ms", timeout)
+        );
+        (await self.call().run("count", request)).int("count");
+    }
+
+    // The collection's document count from its metadata (fast, may be
+    // approximate; not in a session).
+    async estimated_count(timeout is Duration = Duration(seconds: 0.rat())) is int {
+        let request = BsonDocument(self.namespace() + MongoFields().millis("timeout_ms", timeout));
+        (await self.call().run("estimated_count", request)).int("count");
+    }
+
+    // The distinct values of field among the documents that match filter.
+    async distinct(
+        field is string,
+        filter is BsonDocument = BsonDocument(),
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is @Bson {
+        let request = BsonDocument(
+            self.namespace() + [BsonField("field", field), BsonField("filter", filter)] +
+                MongoFields().millis("timeout_ms", timeout)
+        );
+        (await self.call().run("distinct", request)).list("values");
+    }
+
+    // Updates the first matching document (in sort order) and gives it as it
+    // was before, or after with return_after; none when nothing matched (and
+    // nothing was upserted).
+    async find_one_and_update(
+        filter is BsonDocument,
+        update is BsonDocument,
+        return_after is bool = false,
+        upsert is bool = false,
+        sort is BsonDocument = BsonDocument(),
+        projection is BsonDocument = BsonDocument(),
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is Maybe<BsonDocument> {
+        let request = BsonDocument(
+            self.namespace() +
+                [
+                    BsonField("filter", filter),
+                    BsonField("update", update),
+                    BsonField("return_after", return_after),
+                    BsonField("upsert", upsert)
+                ] +
+                MongoFields().document("sort", sort) + MongoFields().document(
+                    "projection",
+                    projection
+                ) +
+                MongoFields().concern(write_concern) + MongoFields().millis("timeout_ms", timeout)
+        );
+        MongoFields().found(await self.call().run("find_one_and_update", request));
+    }
+
+    // Replaces the first matching document and gives it before (or after)
+    // the replacement.
+    async find_one_and_replace(
+        filter is BsonDocument,
+        replacement is BsonDocument,
+        return_after is bool = false,
+        upsert is bool = false,
+        sort is BsonDocument = BsonDocument(),
+        projection is BsonDocument = BsonDocument(),
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is Maybe<BsonDocument> {
+        let request = BsonDocument(
+            self.namespace() +
+                [
+                    BsonField("filter", filter),
+                    BsonField("replacement", replacement),
+                    BsonField("return_after", return_after),
+                    BsonField("upsert", upsert)
+                ] +
+                MongoFields().document("sort", sort) + MongoFields().document(
+                    "projection",
+                    projection
+                ) +
+                MongoFields().concern(write_concern) + MongoFields().millis("timeout_ms", timeout)
+        );
+        MongoFields().found(await self.call().run("find_one_and_replace", request));
+    }
+
+    // Deletes the first matching document and gives it.
+    async find_one_and_delete(
+        filter is BsonDocument,
+        sort is BsonDocument = BsonDocument(),
+        projection is BsonDocument = BsonDocument(),
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is Maybe<BsonDocument> {
+        let request = BsonDocument(
+            self.namespace() + [BsonField("filter", filter)] +
+                MongoFields().document("sort", sort) +
+                MongoFields().document("projection", projection) +
+                MongoFields().concern(write_concern) + MongoFields().millis("timeout_ms", timeout)
+        );
+        MongoFields().found(await self.call().run("find_one_and_delete", request));
+    }
+
+    // Creates an index on keys ({"email": 1}, {"at": -1}, {"text": "text"})
+    // and gives its name. name "" lets the server name it; expire_after (TTL)
+    // 0 is none; partial_filter {} is none.
+    async create_index(
+        keys is BsonDocument,
+        name is string = "",
+        unique is bool = false,
+        sparse is bool = false,
+        hidden_index is bool = false,
+        expire_after is Duration = Duration(seconds: 0.rat()),
+        partial_filter is BsonDocument = BsonDocument(),
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        timeout is Duration = Duration(seconds: 0.rat())
+    ) is string {
+        let seconds = int(MongoMillis(expire_after).count() / 1000);
+        let flags = (if unique: [BsonField("unique", true)] else: MongoFields().nothing()) +
+            (if sparse: [BsonField("sparse", true)] else: MongoFields().nothing()) +
+            (if hidden_index: [BsonField("hidden", true)] else: MongoFields().nothing());
+        let options = BsonDocument(
+            MongoFields().text("name", name) + flags + MongoFields().count(
+                "expire_after_seconds",
+                seconds
+            ) +
+                MongoFields().document("partial_filter", partial_filter)
+        );
+        let request = BsonDocument(
+            self.namespace() + [BsonField("keys", keys), BsonField("options", options)] +
+                MongoFields().concern(write_concern) + MongoFields().millis("timeout_ms", timeout)
+        );
+        (await self.call().run("create_index", request)).text("name");
+    }
+
+    // The collection's index specifications (each with name, key, v, and
+    // unique, sparse, expireAfterSeconds, ... when set).
+    async indexes(timeout is Duration = Duration(seconds: 0.rat())) is @BsonDocument {
+        let request = BsonDocument(self.namespace() + MongoFields().millis("timeout_ms", timeout));
+        MongoFields().documents(await self.call().run("list_indexes", request), "indexes");
+    }
+
+    // Drops the index called name.
+    async drop_index(name is string, timeout is Duration = Duration(seconds: 0.rat())) is void {
+        await self.call().run(
+            "drop_index",
+            BsonDocument(
+                self.namespace() + [BsonField("name", name)] + MongoFields().millis(
+                    "timeout_ms",
+                    timeout
+                )
+            )
+        );
+    }
+
+    // Drops every index but _id's.
+    async drop_indexes(timeout is Duration = Duration(seconds: 0.rat())) is void {
+        await self.call().run(
+            "drop_indexes",
+            BsonDocument(self.namespace() + MongoFields().millis("timeout_ms", timeout))
+        );
+    }
+
+    // Drops the collection with its documents and indexes.
+    async drop(timeout is Duration = Duration(seconds: 0.rat())) is void {
+        await self.call().run(
+            "drop_collection",
+            BsonDocument(self.namespace() + MongoFields().millis("timeout_ms", timeout))
+        );
+    }
+}
+
+// One write of a bulk write, on any collection.
+enum MongoWrite = (
+    // Inserts document (a new ObjectId _id when it has none).
+    insert_one(collection is MongoCollection, document is BsonDocument),
+    // Applies update operators to the first matching document.
+    update_one(
+        collection is MongoCollection,
+        filter is BsonDocument,
+        update is BsonDocument,
+        upsert is bool
+    ),
+    // Applies update operators to every matching document.
+    update_many(
+        collection is MongoCollection,
+        filter is BsonDocument,
+        update is BsonDocument,
+        upsert is bool
+    ),
+    // Replaces the first matching document.
+    replace_one(
+        collection is MongoCollection,
+        filter is BsonDocument,
+        replacement is BsonDocument,
+        upsert is bool
+    ),
+    // Deletes the first matching document.
+    delete_one(collection is MongoCollection, filter is BsonDocument),
+    // Deletes every matching document.
+    delete_many(collection is MongoCollection, filter is BsonDocument)
+);
+
+// Bulk writes as requests and their replies.
+hidden object MongoBulk {
+    has call is MongoCall;
+
+    MongoBulk(call is MongoCall) {
+        self.call = call;
+    }
+
+    async run(
+        writes is @MongoWrite,
+        ordered is bool,
+        write_concern is Maybe<MongoWriteConcern>
+    ) is BsonDocument {
+        confirm writes.size() > 0
+            else throw MongoError.invalid_argument("bulk_write needs at least one write");
+        let encoded = writes.map() -> write {
+            Bson.document(self.write(write));
+        };
+        let request = BsonDocument(
+            [BsonField("writes", encoded), BsonField("ordered", ordered)] + MongoFields().concern(
+                write_concern
+            )
+        );
+        await call.raw("bulk_write", request);
+    }
+
+    result(reply is BsonDocument) is MongoBulkResult {
+        match reply.maybe("error") {
+            case Maybe.some(Bson.document(error)): throw MongoFailure(error).error();
+            case _: MongoBulkResult(reply);
+        }
+    }
+
+    report(reply is BsonDocument) is MongoBulkReport {
+        match reply.maybe("error") {
+            case Maybe.some(Bson.document(error)) {
+                let failure = MongoFailure(error);
+                confirm failure.kind() == "write" else throw failure.error();
+                let partial = match failure.details().maybe("partial") {
+                    case Maybe.some(Bson.document(done)): Maybe.some(MongoBulkResult(done));
+                    case _: Maybe<MongoBulkResult>.none;
+                };
+                MongoBulkReport(
+                    done: partial,
+                    errors: failure.write_errors(),
+                    outcome: failure.outcome()
+                );
+            }
+            case _: MongoBulkReport(
+                done: Maybe.some(MongoBulkResult(reply)),
+                errors: [],
+                outcome: MongoOutcome.not_applied
+            );
+        }
+    }
+
+    write(write is MongoWrite) is BsonDocument {
+        match write {
+            case MongoWrite.insert_one(collection, document): self.on(
+                collection,
+                "insert_one",
+                [BsonField("document", document)]
+            );
+            case MongoWrite.update_one(collection, filter, update, upsert): self.on(
+                collection,
+                "update_one",
+                [
+                    BsonField("filter", filter),
+                    BsonField("update", update),
+                    BsonField("upsert", upsert)
+                ]
+            );
+            case MongoWrite.update_many(collection, filter, update, upsert): self.on(
+                collection,
+                "update_many",
+                [
+                    BsonField("filter", filter),
+                    BsonField("update", update),
+                    BsonField("upsert", upsert)
+                ]
+            );
+            case MongoWrite.replace_one(collection, filter, replacement, upsert): self.on(
+                collection,
+                "replace_one",
+                [
+                    BsonField("filter", filter),
+                    BsonField("replacement", replacement),
+                    BsonField("upsert", upsert)
+                ]
+            );
+            case MongoWrite.delete_one(collection, filter): self.on(
+                collection,
+                "delete_one",
+                [BsonField("filter", filter)]
+            );
+            case MongoWrite.delete_many(collection, filter): self.on(
+                collection,
+                "delete_many",
+                [BsonField("filter", filter)]
+            );
+        }
+    }
+
+    on(collection is MongoCollection, kind is string, fields is @BsonField) is BsonDocument {
+        BsonDocument(
+            [
+                BsonField("kind", kind),
+                BsonField("db", collection.database_name()),
+                BsonField("collection", collection.name())
+            ] + fields
+        );
+    }
+}
+
+// The documents of a find or an aggregation, read from the server in
+// batches. One reader at a time. close() (or the end of its scope) kills the
+// cursor on the server unless it was read to the end. A read that is
+// cancelled, times out or fails ends the cursor (killed on the server); later
+// reads throw cursor_closed.
+object MongoCursor does Closing {
+    has state is mn.Cursor;
+    has size is int;
+    has buffered is Atomic<@BsonDocument>;
+    has position is Atomic<int>;
+    has finished, gone is Atomic<bool>;
+
+    // Adopts a native cursor; use find() or aggregate().
+    MongoCursor(state is mn.Cursor, batch is int) {
+        self.state = state;
+        size = batch;
+        let empty is @BsonDocument = [];
+        buffered = Atomic(empty);
+        position = Atomic(0);
+        finished = Atomic(false);
+        gone = Atomic(false);
+    }
+
+    destroy {
+        self.close();
+    }
+
+    // The next document, none at the end; cursor_closed after close().
+    async next() is Maybe<BsonDocument> {
+        confirm !gone.value() else throw MongoError.cursor_closed;
+        let held = buffered.value();
+        let at = position.value();
+        if at < held.size() {
+            position.replace(at + 1);
+            return Maybe.some(held[at]);
+        }
+        let more = await self.fetched();
+        if more.size() == 0 {
+            return Maybe<BsonDocument>.none;
+        }
+        buffered.replace(more);
+        position.replace(1);
+        Maybe.some(more[0]);
+    }
+
+    // The documents buffered and not yet read, or else the next batch from
+    // the server; [] at the end.
+    async batch() is @BsonDocument {
+        confirm !gone.value() else throw MongoError.cursor_closed;
+        let held = buffered.value();
+        let at = position.value();
+        if at < held.size() {
+            position.replace(held.size());
+            return held.drop(at);
+        }
+        await self.fetched();
+    }
+
+    // Every remaining document.
+    async all() is @BsonDocument {
+        let first = await self.batch();
+        if first.size() == 0 {
+            return first;
+        }
+        first + await self.all();
+    }
+
+    // Whether it was closed, or read to its end.
+    closed() is bool {
+        gone.value() || finished.value() && position.value() >= buffered.value().size();
+    }
+
+    // Closes it: the server-side cursor is killed unless it was exhausted.
+    close() is void {
+        if gone.compare_and_replace(expected: false, revised: true) {
+            mn.cursor_close(state);
+        }
+    }
+
+    hidden async fetched() is @BsonDocument {
+        confirm !gone.value() else throw MongoError.cursor_closed;
+        if finished.value() {
+            let empty is @BsonDocument = [];
+            return empty;
+        }
+        let reply = try {
+            await mn.cursor_next(state, size);
+        }
+        catch failure is NativeFailure {
+            throw MongoNativeFailure(failure).error();
+        };
+        let content = MongoAnswer(reply).checked();
+        if content.boolean("exhausted") {
+            finished.replace(true);
+        }
+        MongoFields().documents(content, "documents");
+    }
+}
+
+// A session: causally consistent reads, and transactions. Operations join it
+// through collection.through(session) or session.database(name). One
+// operation at a time runs in a session. close() (or the end of its scope)
+// ends it; an open transaction is then aborted.
+//
+// Transactions are explicit: start_transaction(), the operations, then
+// commit() or abort(). The package never retries a transaction or a commit.
+// When an operation inside a transaction is cancelled or times out, the
+// transaction is aborted in the background (its writes are never applied).
+// When commit() fails with an unknown outcome (MongoErrorInfo.unknown_commit,
+// or a timeout), calling commit() again is safe on the server and gives the
+// first commit's result; the program decides whether to.
+object MongoSession does Closing {
+    has client is mn.Client;
+    has session is mn.Session;
+    has batch is int;
+    has open is Atomic<bool>;
+
+    // Adopts a native session; use MongoClient.session().
+    MongoSession(client is mn.Client, state is mn.Session, batch is int) {
+        self.client = client;
+        session = state;
+        self.batch = batch;
+        open = Atomic(true);
+    }
+
+    destroy {
+        self.close();
+    }
+
+    // The native session, for collections run through it.
+    cap Wire {
+        // The handle.
+        state is mn.Session {
+            session;
+        }
+    }
+
+    // A database whose operations run in this session.
+    database(name is string) is MongoDatabase {
+        MongoDatabase(client: client, name: name, session: Maybe.some(session), batch: batch);
+    }
+
+    // Starts a transaction. The options default to the client's.
+    async start_transaction(
+        write_concern is Maybe<MongoWriteConcern> = Maybe<MongoWriteConcern>.none,
+        read_concern is Maybe<MongoReadConcern> = Maybe<MongoReadConcern>.none,
+        read_preference is Maybe<MongoReadPreference> = Maybe<MongoReadPreference>.none,
+        max_commit_time is Duration = Duration(seconds: 0.rat())
+    ) is void {
+        confirm open.value() else throw MongoError.closed;
+        let concern = match read_concern {
+            case Maybe.some(level): [BsonField("read_concern", MongoNames().concern(level))];
+            case Maybe.none: MongoFields().nothing();
+        };
+        let request = BsonRequest(BsonDocument(
+            MongoFields().concern(write_concern) + concern + MongoFields().preference(
+                read_preference
+            ) +
+                MongoFields().millis("max_commit_time_ms", max_commit_time)
+        ));
+        let reply = try {
+            await mn.transaction_start(
+                session,
+                request.kinds(),
+                request.a(),
+                request.b(),
+                request.names(),
+                request.texts(),
+                request.floats(),
+                request.blobs()
+            );
+        }
+        catch failure is NativeFailure {
+            throw MongoNativeFailure(failure).error();
+        };
+        MongoAnswer(reply).checked();
+    }
+
+    // Commits the transaction. An unknown outcome is thrown as is (see the
+    // object's description); nothing is resent.
+    async commit() is void {
+        confirm open.value() else throw MongoError.closed;
+        let reply = try {
+            await mn.transaction_commit(session);
+        }
+        catch failure is NativeFailure {
+            throw MongoNativeFailure(failure).error();
+        };
+        MongoAnswer(reply).checked();
+    }
+
+    // Aborts the transaction: none of its writes are applied.
+    async abort() is void {
+        confirm open.value() else throw MongoError.closed;
+        let reply = try {
+            await mn.transaction_abort(session);
+        }
+        catch failure is NativeFailure {
+            throw MongoNativeFailure(failure).error();
+        };
+        MongoAnswer(reply).checked();
+    }
+
+    // Runs writes as one bulkWrite command in this session (and its
+    // transaction).
+    async bulk_write(writes is @MongoWrite, ordered is bool = true) is MongoBulkResult {
+        let call = MongoCall(client, Maybe.some(session));
+        MongoBulk(call).result(
+            await MongoBulk(call).run(writes, ordered, Maybe<MongoWriteConcern>.none)
+        );
+    }
+
+    // Whether a transaction is open.
+    in_transaction() is bool {
+        open.value() && mn.session_in_transaction(session);
+    }
+
+    // How many transactions were aborted because an operation in them was
+    // cancelled or timed out.
+    interrupted() is int {
+        if !open.value() {
+            return 0;
+        }
+        mn.session_interrupted(session);
+    }
+
+    // Whether it was closed.
+    closed() is bool {
+        !open.value();
+    }
+
+    // Ends the session; an open transaction is aborted.
+    close() is void {
+        if open.compare_and_replace(expected: true, revised: false) {
+            mn.session_end(session);
+        }
+    }
+}
