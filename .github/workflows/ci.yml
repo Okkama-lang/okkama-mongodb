@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, work/mongodb-package]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.2"
+  RUST_VERSION: "1.97"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  okkama:
+    name: Okkama modules (released 0.7.2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install released Okkama/Blade (sha256 checked)
+        run: |
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Format
+        run: okkama fmt --check src/mongodb.ok src/native.ok tests/live.ok
+      - name: Lint (warnings fail)
+        run: |
+          okkama lint src/mongodb.ok src/native.ok tests/live.ok 2>&1 | tee "$RUNNER_TEMP/lint.txt"
+          if grep -q "warning" "$RUNNER_TEMP/lint.txt"; then exit 1; fi
+      - name: Check
+        run: okkama check src/mongodb.ok && okkama check tests/live.ok
+      - name: Module tests
+        run: okkama run -t src/mongodb.ok
+      - name: README examples compile in an independent Blade project
+        run: |
+          scripts/readme-examples.sh
+          for example in .test/readme/*.ok; do
+            SMOKE_COMPILE_ONLY=1 SMOKE_DIR="$RUNNER_TEMP/compile-$(basename "$example" .ok)" \
+              scripts/consumer-smoke.sh "$example"
+          done
+
+  core:
+    name: Rust core (fmt, clippy, unit, integration against MongoDB 8.0)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - name: rustfmt
+        run: rustfmt --check --edition 2024 core/src/*.rs core/tests/*.rs native/src/lib.rs
+      - name: clippy
+        run: cargo clippy --locked --all-targets --manifest-path core/Cargo.toml -- -D warnings
+      - name: Build with the lockfile
+        run: cargo build --locked --manifest-path core/Cargo.toml
+      - name: Unit tests
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib
+      - name: Start a MongoDB 8.0 replica set (auth, TLS) and a standalone server
+        env:
+          MONGODB_STANDALONE: "1"
+        run: scripts/mongo-up.sh
+      - name: Integration tests against the real servers
+        env:
+          MONGODB_TEST_REQUIRED: "1"
+          MONGODB_TEST_STANDALONE: "1"
+        run: cargo test --locked --manifest-path core/Cargo.toml --test live -- --test-threads 4
+      - name: Server log on failure
+        if: failure()
+        run: docker logs --tail 50 okkama-mongodb-test || true
+
+  native-and-smoke:
+    name: Native library, Okkama end-to-end, Blade smoke (needs the SDK)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      # How Cargo reaches the unpublished okkama-ext (Okkama-lang/okkama#1238),
+      # at a revision with blocking cancellation (#1257): "git=URL,rev=REV" once
+      # it is in a public repository. Unset today.
+      OKKAMA_EXT_PATCH: ${{ vars.OKKAMA_EXT_PATCH }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install released Okkama/Blade (sha256 checked)
+        run: |
+          scripts/install-okkama.sh "$RUNNER_TEMP/okkama" "$OKKAMA_VERSION"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: SDK availability
+        run: |
+          if [ -z "$OKKAMA_EXT_PATCH" ]; then
+            echo "::error title=BLOCKED: SDK not public::okkama-ext 0.1.0 is neither on crates.io nor in a public repository (Okkama-lang/okkama#1238). The native library cannot be built, so the Okkama end-to-end tests and the Blade build/run below do not run. This job fails on purpose instead of showing a skipped integration as green."
+            exit 1
+          fi
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Start a MongoDB 8.0 replica set (auth, TLS)
+        run: scripts/mongo-up.sh
+      - name: README examples through blade sync/build/run in an independent project
+        env:
+          MONGODB_URI: "mongodb://127.0.0.1:37017/?replicaSet=rs0"
+          MONGODB_USER: okkama
+          MONGODB_PASSWORD: okkama-test-only
+        run: |
+          scripts/readme-examples.sh
+          export MONGODB_CA="$PWD/.test/certs/ca.pem"
+          for example in quickstart deadlines; do
+            SMOKE_DIR="$RUNNER_TEMP/smoke-$example" scripts/consumer-smoke.sh ".test/readme/$example.ok" "tests/readme/$example.out"
+          done
+      - name: Okkama end-to-end tests through the native library
+        run: okkama run --ext "$RUNNER_TEMP/smoke-quickstart/app/target/native/mongodb/extension.so" tests/live.ok
