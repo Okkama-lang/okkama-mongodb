@@ -8,6 +8,8 @@
 //! MONGODB_TEST_CERTS (.test/certs), MONGODB_TEST_STANDALONE_PORT (37018,
 //! checked only when MONGODB_TEST_STANDALONE=1).
 
+#![allow(clippy::result_large_err)]
+
 use mongodb_core::failure::{FailureKind, Outcome};
 use mongodb_core::mongodb::bson::{
     Binary, Bson, Decimal128, Document, JavaScriptCodeWithScope, RawDocumentBuf, Regex, Timestamp, doc, oid::ObjectId,
