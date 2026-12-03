@@ -28,6 +28,25 @@ client certificate for X.509, and an unrelated CA for negative tests):
 | Okkama end-to-end through the native library (`tests/live.ok`, 13 checks), also under `OKKAMA_EXT_CHECK=1` | 13/13 |
 | Independent Blade project from `git archive HEAD`, pinned path dependency, `blade sync` / `blade build` (about 77 s from clean) / `blade run`, both README examples, output compared, `blade run --no-native` refuses | pass |
 
+## Linux x86_64 (Docker `linux/amd64` under emulation on the same host)
+
+The library was cross-built in a native arm64 `rust:1.97-bookworm` container
+(`cargo build --release --locked --target x86_64-unknown-linux-gnu` with the Debian cross gcc,
+which ring's C code also uses). The result is an ELF x86-64 shared object. The released Linux
+Okkama 0.7.2 ran it in a `debian:12-slim` `linux/amd64` container that shares the MongoDB
+container's network, so TLS to 127.0.0.1 is verified against the certificate.
+
+| Check | Result |
+|---|---|
+| `okkama ext declare` of the `.so` | the same 27 declarations as `src/native.ok` |
+| `okkama run -t src/mongodb.ok` | 10/10 |
+| `tests/live.ok` through the native library, under `OKKAMA_EXT_CHECK=1` | 13/13 (`Within` released in 338 ms under emulation) |
+| Independent Blade project: `blade sync`, `okkama check` and `okkama run --ext` of both README examples | same output as on macOS |
+| `blade build` / `blade run` on Linux | **not run**: Blade runs Cargo, and rustc crashes under qemu emulation (reported by the sibling MySQL and Kafka packages). The CI job runs it natively on x86_64 once the SDK is reachable. |
+
+The Rust core's unit and integration tests also run natively on x86_64 in hosted CI
+(ubuntu-24.04, MongoDB 8.0 replica set with auth and TLS, and a standalone server).
+
 ## What the checks cover
 
 - **Typed BSON**: all 21 BSON types including the deprecated ones, NaN and infinities, int32 and
