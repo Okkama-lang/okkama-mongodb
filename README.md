@@ -364,11 +364,16 @@ topology (addresses, last errors) are reduced to a short cause.
 
 TLS runs inside the native library with rustls (TLS 1.2 and 1.3, ring). The server's chain and
 host name are always verified, against a PEM file (`MongoTls(authority)`) or the bundled Mozilla
-roots; there is no option to skip verification. A client certificate (PEM with its key) is
-supported for X.509 authentication or servers that require one; encrypted private keys are not.
-Authentication: SCRAM-SHA-256 and SCRAM-SHA-1 (negotiated), MONGODB-X509 and PLAIN. Not built
-in: AWS, Kerberos (GSSAPI) and OIDC. The tests cover SCRAM over plain TCP and TLS, verified TLS
-by IP address and by host name, an unrelated CA refused, a wrong password, and X.509.
+roots; there is no option to skip verification. A connection string that tries to
+(`tlsInsecure=true`, `tlsAllowInvalidCertificates=true`) is refused with `config`;
+`tlsAllowInvalidHostnames` and the OCSP and revocation options are unknown to the driver with
+rustls and refused as well. A client certificate (PEM with its key) is supported for X.509
+authentication or servers that require one; encrypted private keys are not.
+Authentication: SCRAM-SHA-256 and SCRAM-SHA-1 (negotiated), MONGODB-X509 and PLAIN. PLAIN sends
+the password as it is, so it is refused with `config` unless TLS is on. Not built in: AWS,
+Kerberos (GSSAPI) and OIDC. The tests cover SCRAM over plain TCP and TLS, verified TLS by IP
+address and by host name, an unrelated CA refused, a wrong password, X.509, and the refused
+insecure TLS options and PLAIN without TLS.
 
 ## Limitations
 
@@ -397,7 +402,7 @@ by IP address and by host name, an unrelated CA refused, a wrong password, and X
 | What | Command | Needs |
 |---|---|---|
 | Test deployment: a single-node replica set `rs0` with keyFile auth and TLS offered (`preferTLS`), test users and an X.509 user; optionally a standalone server | `scripts/mongo-up.sh` (`MONGODB_STANDALONE=1` adds the standalone on 37018); `scripts/mongo-down.sh [--remove]` | Docker |
-| Rust unit tests: BSON columns for every type, failures, waiting and cancellation, poisoned transactions | `cargo test --locked --manifest-path core/Cargo.toml --lib` | Rust |
+| Rust unit tests: BSON columns for every type, failures, waiting and cancellation, poisoned transactions, refused insecure TLS options and PLAIN without TLS | `cargo test --locked --manifest-path core/Cargo.toml --lib` | Rust |
 | Rust integration tests (16): every BSON type through the server, CRUD, partial failures, bulk writes, indexes, transactions (commit, abort, conflict, cancelled operation, commit right after a cancelled one), cursor kill on close, drop and cancelled `getMore` (checked with `$currentOp`), deadlines and `killOp`, server-side stop of a cancelled read, TLS and X.509, auth, close, standalone CRUD | `cargo test --locked --manifest-path core/Cargo.toml --test live` (`MONGODB_TEST_REQUIRED=1` makes a missing server fail; `MONGODB_TEST_STANDALONE=1` adds the standalone) | the test deployment |
 | Okkama module tests | `okkama run -t src/mongodb.ok` | Okkama 0.7.2 |
 | Okkama end-to-end through the native library: 14 checks | `okkama run --ext native/target/release/libokkama_mongodb.{dylib,so} tests/live.ok` | SDK copy, the test deployment |

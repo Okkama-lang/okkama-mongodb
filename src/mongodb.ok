@@ -1640,7 +1640,8 @@ enum MongoMechanism = (
     scram_sha_1,
     // MONGODB-X509: the TLS client certificate is the identity.
     x509,
-    // PLAIN (LDAP proxy authentication; the password crosses TLS in clear).
+    // PLAIN (LDAP proxy authentication). It sends the password as it is, so
+    // client() refuses it (config) unless TLS is on.
     plain
 );
 
@@ -1715,8 +1716,10 @@ object MongoCredentials {
 }
 
 // TLS. The driver verifies the server's certificate chain and host name;
-// there is no mode without verification. TLS runs in the extension (rustls),
-// not through Okkama's net/tls.
+// there is no mode without verification, and client() refuses (config) a
+// connection string that turns it off (tlsInsecure,
+// tlsAllowInvalidCertificates). TLS runs in the extension (rustls), not
+// through Okkama's net/tls.
 object MongoTls {
     has mode, authority, certificate is string;
 

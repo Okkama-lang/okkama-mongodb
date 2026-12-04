@@ -137,6 +137,19 @@ impl Mongo {
             })
         };
         let mut options = limit.run("connect", Effect::Read, parse)?;
+        // The driver would honour tlsInsecure and tlsAllowInvalidCertificates
+        // from the URI and accept any server certificate. Verification is not
+        // something a connection string may switch off. (The driver itself
+        // refuses tlsAllowInvalidHostnames and the OCSP and revocation options
+        // with rustls: they are unknown options there.)
+        if let Some(Tls::Enabled(tls)) = &options.tls
+            && tls.allow_invalid_certificates == Some(true)
+        {
+            return Err(Failure::config(
+                "connect: the connection string turns off TLS certificate verification \
+                 (tlsInsecure or tlsAllowInvalidCertificates), which the package does not allow",
+            ));
+        }
 
         if user.is_some() || password.is_some() || mechanism.is_some() || source.is_some() {
             let mut credential = options.credential.take().unwrap_or_default();
@@ -170,6 +183,11 @@ impl Mongo {
                 }
                 Some(_) => return Err(Failure::config("an unknown TLS mode")),
             }
+        }
+        // PLAIN sends the password as it is: only inside TLS.
+        let plain = options.credential.as_ref().is_some_and(|c| c.mechanism == Some(AuthMechanism::Plain));
+        if plain && !matches!(options.tls, Some(Tls::Enabled(_))) {
+            return Err(Failure::config("connect: PLAIN authentication sends the password in the clear; it needs TLS"));
         }
         if let Some(name) = app_name {
             options.app_name = Some(name);
@@ -317,5 +335,71 @@ impl Mongo {
                 client.shutdown().immediate(true).await;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::failure::FailureKind;
+    use crate::wait::never;
+
+    fn connect(uri: &str, extra: Document) -> Result<Mongo, Failure> {
+        let mut settings = doc! { "uri": uri, "user": "u", "server_selection_timeout_ms": 100_i64 };
+        settings.extend(extra);
+        Mongo::connect(&settings, Some(b"secret".to_vec()), Limit::new(Some(Duration::from_secs(5)), &never))
+    }
+
+    fn refused(uri: &str, extra: Document) -> String {
+        match connect(uri, extra) {
+            Ok(_) => panic!("{uri} was accepted"),
+            Err(failure) => {
+                assert_eq!(failure.kind, FailureKind::Config, "{uri}: {failure:?}");
+                assert!(!failure.message.contains("127.0.0.1"), "the URI is not echoed");
+                failure.message
+            }
+        }
+    }
+
+    #[test]
+    fn a_connection_string_cannot_turn_off_certificate_verification() {
+        let base = "mongodb://127.0.0.1:1/?";
+        for options in
+            ["tlsInsecure=true", "tlsAllowInvalidCertificates=true", "tls=true&tlsAllowInvalidCertificates=true"]
+        {
+            let message = refused(&format!("{base}{options}"), doc! {});
+            assert!(message.contains("certificate verification"), "{options}: {message}");
+            // Also when the settings enable TLS themselves.
+            refused(&format!("{base}{options}"), doc! { "tls": { "mode": "enabled" } });
+        }
+        // Options the driver does not know with rustls are refused by it.
+        for options in [
+            "tls=true&tlsAllowInvalidHostnames=true",
+            "tls=true&tlsDisableOCSPEndpointCheck=true",
+            "tls=true&tlsDisableCertificateRevocationCheck=true",
+        ] {
+            refused(&format!("{base}{options}"), doc! {});
+        }
+        // Verification left on is fine.
+        assert!(connect(&format!("{base}tls=true&tlsAllowInvalidCertificates=false"), doc! {}).is_ok());
+        assert!(connect(&format!("{base}tls=true&tlsInsecure=false"), doc! {}).is_ok());
+    }
+
+    #[test]
+    fn plain_authentication_needs_tls() {
+        let uri = "mongodb://127.0.0.1:1/";
+        let message = refused(uri, doc! { "mechanism": "PLAIN" });
+        assert!(message.contains("PLAIN"), "{message}");
+        let in_uri = "mongodb://u:p@127.0.0.1:1/?authMechanism=PLAIN";
+        let m = refused(in_uri, doc! {});
+        assert!(m.contains("PLAIN"), "{m}");
+        let disabled =
+            refused(&format!("{uri}?tls=true"), doc! { "mechanism": "PLAIN", "tls": { "mode": "disabled" } });
+        assert!(disabled.contains("PLAIN"));
+        assert!(connect(uri, doc! { "mechanism": "PLAIN", "tls": { "mode": "enabled" } }).is_ok());
+        assert!(connect(&format!("{in_uri}&tls=true"), doc! {}).is_ok());
+        // SCRAM never sends the password, with or without TLS.
+        assert!(connect(uri, doc! { "mechanism": "SCRAM-SHA-256" }).is_ok());
+        assert!(connect(uri, doc! {}).is_ok());
     }
 }
