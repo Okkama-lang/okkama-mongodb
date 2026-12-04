@@ -123,6 +123,9 @@ native session_in_transaction(session is Session) is bool;
 // How many of the session's transactions were aborted after a cancelled or timed-out operation.
 native session_interrupted(session is Session) is int;
 
+// An operation through the session was cancelled: poisons its open transaction.
+native session_cancelled(session is Session) is void;
+
 // Ends the session (an open transaction is aborted) and releases it.
 native session_end(session is Session) is void;
 

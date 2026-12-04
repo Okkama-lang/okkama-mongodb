@@ -347,12 +347,12 @@ topology (addresses, last errors) are reduced to a short cause.
     also when the cancellation arrives after the read took its batch from the server, which the
     host then discards: `closed()` is true and the next read throws `cursor_closed` instead of
     going on after the lost documents;
-  - an operation inside a transaction that is cancelled or times out poisons the transaction,
-    and the client aborts it in the background (`interrupted()` counts them): none of its
-    writes are applied. `commit()` of a poisoned transaction throws `transaction` right away,
-    without waiting for that abort, and so does any operation through the session (after an
-    abort, the driver would run it outside a transaction), until `abort()` (which then
-    succeeds) or `start_transaction()`.
+  - an operation inside a transaction that is cancelled or times out poisons the transaction
+    (also when the cancellation arrives after the operation finished), and the client aborts it
+    in the background (`interrupted()` counts them): none of its writes are applied. `commit()`
+    of a poisoned transaction throws `transaction` right away, without waiting for that abort,
+    and so does any operation through the session (after an abort, the driver would run it
+    outside a transaction), until `abort()` (which then succeeds) or `start_transaction()`.
     A cancelled `commit` is left alone: its outcome is unknown.
 - **Cursors.** `close()` or the end of the cursor's scope kills it on the server (`killCursors`,
   measured: gone within 3 ms) unless it was read to its end. A cursor in a session holds the
@@ -400,7 +400,7 @@ by IP address and by host name, an unrelated CA refused, a wrong password, and X
 | Rust unit tests: BSON columns for every type, failures, waiting and cancellation, poisoned transactions | `cargo test --locked --manifest-path core/Cargo.toml --lib` | Rust |
 | Rust integration tests (16): every BSON type through the server, CRUD, partial failures, bulk writes, indexes, transactions (commit, abort, conflict, cancelled operation, commit right after a cancelled one), cursor kill on close, drop and cancelled `getMore` (checked with `$currentOp`), deadlines and `killOp`, server-side stop of a cancelled read, TLS and X.509, auth, close, standalone CRUD | `cargo test --locked --manifest-path core/Cargo.toml --test live` (`MONGODB_TEST_REQUIRED=1` makes a missing server fail; `MONGODB_TEST_STANDALONE=1` adds the standalone) | the test deployment |
 | Okkama module tests | `okkama run -t src/mongodb.ok` | Okkama 0.7.2 |
-| Okkama end-to-end through the native library: 13 checks | `okkama run --ext native/target/release/libokkama_mongodb.{dylib,so} tests/live.ok` | SDK copy, the test deployment |
+| Okkama end-to-end through the native library: 14 checks | `okkama run --ext native/target/release/libokkama_mongodb.{dylib,so} tests/live.ok` | SDK copy, the test deployment |
 | Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh` and then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | SDK copy (`OKKAMA_EXT_PATCH`), the test deployment |
 
 The test settings are `MONGODB_TEST_HOST`, `MONGODB_TEST_PORT` (37017), `MONGODB_TEST_PASSWORD`

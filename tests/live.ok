@@ -626,6 +626,16 @@ async main() is int {
         true;
     };
     confirm txn_timed_out;
+    // Right away, without waiting for the background abort: the transaction
+    // is poisoned, so commit() refuses it.
+    let commit_refused = try {
+        await txn.commit();
+        false;
+    }
+    catch MongoError.transaction(_) {
+        true;
+    };
+    confirm commit_refused;
     let aborted = Elapsed();
     loop {
         last if txn.interrupted() == 1;
@@ -634,8 +644,9 @@ async main() is int {
     }
     confirm !txn.in_transaction()
         && await accounts.count(BsonDocument(BsonField("_id", "never"))) == 0;
+    await txn.abort();
     report.ok(
-        "cancelled operation in a transaction: transaction aborted in the background, its insert never applied"
+        "cancelled operation in a transaction: commit refused at once, transaction aborted, its insert never applied"
     );
 
     // operation_timeout on a write: unknown outcome, and the write is stopped

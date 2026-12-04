@@ -113,7 +113,8 @@ enum MongoError is Error = (
         message is string
     ),
     // Not allowed in the session's transaction state, such as commit after
-    // abort, or a transaction already open.
+    // abort, a transaction already open, or commit or an operation in a
+    // transaction poisoned by a cancelled operation (nothing of it applied).
     transaction(message is string),
     // The client, session or cursor handle was closed.
     closed,
@@ -2086,6 +2087,19 @@ hidden object MongoCall {
         catch failure is NativeFailure {
             throw MongoNativeFailure(failure).error();
         }
+        catch failure is Cancelled {
+            // The cancellation can arrive after the native call returned; the
+            // host then discards its reply. Either way the session's open
+            // transaction is poisoned, so commit() cannot apply it without
+            // this operation.
+            match session {
+                case Maybe.some(open) {
+                    mn.session_cancelled(open);
+                }
+                case Maybe.none {}
+            }
+            throw;
+        }
     }
 
     // The reply document; its error as a MongoError.
@@ -3291,7 +3305,9 @@ object MongoCursor does Closing {
 // Transactions are explicit: start_transaction(), the operations, then
 // commit() or abort(). The package never retries a transaction or a commit.
 // When an operation inside a transaction is cancelled or times out, the
-// transaction is aborted in the background (its writes are never applied).
+// transaction is poisoned and aborted in the background (its writes are never
+// applied): commit() and operations through the session then throw
+// transaction at once, until abort() or start_transaction().
 // When commit() fails with an unknown outcome (MongoErrorInfo.unknown_commit,
 // or a timeout), calling commit() again is safe on the server and gives the
 // first commit's result; the program decides whether to.
@@ -3363,7 +3379,8 @@ object MongoSession does Closing {
     }
 
     // Commits the transaction. An unknown outcome is thrown as is (see the
-    // object's description); nothing is resent.
+    // object's description); nothing is resent. A poisoned transaction is not
+    // committed: transaction is thrown.
     async commit() is void {
         confirm open.value() else throw MongoError.closed;
         let reply = try {
@@ -3375,7 +3392,8 @@ object MongoSession does Closing {
         MongoAnswer(reply).checked();
     }
 
-    // Aborts the transaction: none of its writes are applied.
+    // Aborts the transaction: none of its writes are applied. Ends a
+    // poisoned transaction too, also one already aborted in the background.
     async abort() is void {
         confirm open.value() else throw MongoError.closed;
         let reply = try {

@@ -258,6 +258,15 @@ fn session_interrupted(session: &Session) -> i64 {
     i64::try_from(session.0.interrupted()).unwrap_or(i64::MAX)
 }
 
+/// An operation through the session was cancelled, perhaps after its native
+/// call returned (the host then discards the reply): poisons the session's
+/// open transaction at once, so that commit() cannot apply it without that
+/// operation, and aborts it in the background.
+#[native]
+fn session_cancelled(session: &Session) {
+    session.0.after_interruption();
+}
+
 /// Ends the session (an open transaction is aborted) and releases the handle.
 #[native(release)]
 fn session_end(session: Shared<Session>) {
@@ -311,6 +320,7 @@ extension!(
         transaction_abort,
         session_in_transaction,
         session_interrupted,
+        session_cancelled,
         session_end,
         close,
         client_release,
