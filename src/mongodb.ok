@@ -3179,8 +3179,9 @@ hidden object MongoBulk {
 // The documents of a find or an aggregation, read from the server in
 // batches. One reader at a time. close() (or the end of its scope) kills the
 // cursor on the server unless it was read to the end. A read that is
-// cancelled, times out or fails ends the cursor (killed on the server); later
-// reads throw cursor_closed.
+// cancelled, times out or fails ends the cursor (killed on the server), also
+// when the cancellation came after the batch was taken: closed() is then true
+// and later reads throw cursor_closed instead of skipping documents.
 object MongoCursor does Closing {
     has state is mn.Cursor;
     has size is int;
@@ -3261,11 +3262,18 @@ object MongoCursor does Closing {
             let empty is @BsonDocument = [];
             return empty;
         }
+        // A cancellation can arrive after the native read took the documents
+        // out of the cursor; the host then discards them. Ending the cursor
+        // here keeps the next read from going on after the lost batch.
         let reply = try {
             await mn.cursor_next(state, size);
         }
         catch failure is NativeFailure {
             throw MongoNativeFailure(failure).error();
+        }
+        catch failure is Cancelled {
+            self.close();
+            throw;
         };
         let content = MongoAnswer(reply).checked();
         if content.boolean("exhausted") {

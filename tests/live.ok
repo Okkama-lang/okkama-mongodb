@@ -547,6 +547,37 @@ async main() is int {
     report.ok("cursor close: killCursors, gone from the server in " + killed.millis().string() +
         " ms, later reads cursor_closed");
 
+    // A cancelled cursor read ends the cursor: closed() at once, and the next
+    // read throws cursor_closed instead of going on after the batch.
+    let trickle = await many.find(
+        filter: BsonDocument(BsonField("$where", "sleep(200) || true")),
+        batch_size: 2
+    );
+    confirm (await trickle.next()) != Maybe<BsonDocument>.none;
+    confirm (await trickle.next()) != Maybe<BsonDocument>.none;
+    let cut is Within<Maybe<BsonDocument>> = Within(
+        origin: trickle.next(),
+        limit: Duration(seconds: 1 / 10),
+        clock: SystemClock()
+    );
+    let cut_timed_out = try {
+        await cut.outcome();
+        false;
+    }
+    catch failure is TimedOut {
+        true;
+    };
+    confirm cut_timed_out && trickle.closed();
+    let after_cut = try {
+        await trickle.next();
+        false;
+    }
+    catch MongoError.cursor_closed {
+        true;
+    };
+    confirm after_cut;
+    report.ok("cancelled cursor read: cursor closed at once, later reads cursor_closed");
+
     // Cancellation: a Within deadline releases the caller, the server stops
     // the read (the driver drops the connection).
     let slow_tag = fresh.name("slow");

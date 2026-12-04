@@ -343,7 +343,10 @@ topology (addresses, last errors) are reduced to a short cause.
     (`interrupts()` counts them; measured: sent about 15 ms after the timeout). A write that the
     program gave its own `comment` is not tagged and keeps running. Either way the outcome is
     `unknown`: part of a multi-document write may have been applied before it stopped;
-  - a cursor read that is cancelled, times out or fails ends the cursor (killed on the server);
+  - a cursor read that is cancelled, times out or fails ends the cursor (killed on the server),
+    also when the cancellation arrives after the read took its batch from the server, which the
+    host then discards: `closed()` is true and the next read throws `cursor_closed` instead of
+    going on after the lost documents;
   - an operation inside a transaction that is cancelled or times out makes the client abort the
     transaction in the background (`interrupted()` counts them): none of its writes are applied.
     A cancelled `commit` is left alone: its outcome is unknown.
