@@ -552,6 +552,50 @@ fn a_cancelled_operation_aborts_its_transaction() {
 }
 
 #[test]
+fn commit_right_after_a_cancelled_write_commits_nothing() {
+    if !available() {
+        return;
+    }
+    let mongo = client();
+    let c = fresh("txnrace");
+    run(&mongo, "insert_one", with(ns(&c), doc! { "document": { "_id": 1_i32 } })).unwrap();
+    let limit = || Limit::new(Some(Duration::from_secs(10)), &never);
+    let session = Session::start(&mongo, doc! {}, limit()).unwrap();
+    session.start_transaction(doc! {}, limit()).unwrap();
+    run_in(&mongo, &session, "insert_one", with(ns(&c), doc! { "document": { "_id": 2_i32 } })).unwrap();
+    // The background abort waits, so commit takes the session first: the
+    // order that a busy runtime can produce.
+    session.hold_background_aborts(true);
+    // The second write of the transaction is cancelled before it is sent
+    // (a Within that ends at the call). A write cancelled in flight is
+    // killed on the server, which aborts the transaction itself; one that
+    // never left must not let commit apply the first write alone.
+    let second = with(ns(&c), doc! { "document": { "_id": 3_i32 } });
+    let failure = call(&mongo, Some(&session), "insert_one", second, &|| true).err().unwrap();
+    assert_eq!(failure.kind, FailureKind::Cancelled);
+    // No waiting for the background abort: commit must not commit.
+    let commit = session.commit(limit()).unwrap_err();
+    assert_eq!((commit.kind, commit.outcome), (FailureKind::Transaction, Outcome::NotApplied), "{commit:?}");
+    assert!(!session.in_transaction());
+    // Nor does a later write run outside the aborted transaction.
+    let after = run_in(&mongo, &session, "insert_one", with(ns(&c), doc! { "document": { "_id": 4_i32 } }));
+    assert_eq!(after.unwrap_err().kind, FailureKind::Transaction);
+    assert_eq!(session.commit(limit()).unwrap_err().kind, FailureKind::Transaction, "still poisoned");
+    session.hold_background_aborts(false);
+    assert_eq!(session.interrupted(), 1);
+    let count = run(&mongo, "count", ns(&c)).unwrap().get_i64("count").unwrap();
+    assert_eq!(count, 1, "neither the transaction's insert nor the later one is applied");
+    // abort() ends the poisoned transaction; the session is usable again.
+    session.abort(limit()).unwrap();
+    session.start_transaction(doc! {}, limit()).unwrap();
+    run_in(&mongo, &session, "insert_one", with(ns(&c), doc! { "document": { "_id": 5_i32 } })).unwrap();
+    session.commit(limit()).unwrap();
+    assert_eq!(run(&mongo, "count", ns(&c)).unwrap().get_i64("count").unwrap(), 2);
+    assert_eq!(session.interrupted(), 1, "the background abort found nothing left to do");
+    session.end();
+}
+
+#[test]
 fn closing_a_cursor_kills_it_on_the_server() {
     if !available() {
         return;

@@ -8,7 +8,7 @@ use crate::client::{Mongo, read_preference, write_concern};
 use crate::cursor::{Cursor, Inner};
 use crate::failure::{Effect, Failure, FailureKind, Outcome};
 use crate::request::Request;
-use crate::session::{Session, SessionState};
+use crate::session::{Session, SessionState, poisoned};
 use crate::wait::Stop;
 use mongodb::bson::{Bson, Document, doc, oid::ObjectId};
 use mongodb::options::{
@@ -91,11 +91,22 @@ pub fn call(
     let limit = mongo.limit(Some(&request), stop)?;
     let messages = mongo.policy.server_messages;
     let state = session.map(|s| s.state.clone());
+    let mark = session.map(|s| s.mark.clone());
+    let bound = mongo.policy.abort_timeout;
     let result = limit.run(op, effect, async {
         let mut guard: Option<OwnedMutexGuard<SessionState>> = match &state {
             Some(state) => Some(state.clone().lock_owned().await),
             None => None,
         };
+        if let (Some(guard), Some(mark)) = (guard.as_mut(), mark.as_ref()) {
+            // In a poisoned transaction nothing runs: after its abort the
+            // driver would run the operation outside any transaction.
+            guard.take_mark(mark);
+            if guard.poisoned {
+                guard.finish_poisoned(bound).await;
+                return Err(poisoned(op));
+            }
+        }
         let client_session: Option<&mut ClientSession> = match guard.as_mut() {
             Some(guard) => Some(guard.session.as_mut().ok_or_else(|| Failure::closed(op))?),
             None => None,
