@@ -31,14 +31,14 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
    Check the `.sha256`, then run `./install.sh --prefix DIR` and put `DIR/bin` on `PATH`
    (`scripts/install-okkama.sh DIR` does both).
 2. Get an SDK copy: the crates `okkama-ext`, `okkama-ext-macros` and `okkama-ext-abi` of
-   Okkama's `okkama-rs/crates` at `c3d053465` (the SDK under MIT OR Apache-2.0, #1238, with
-   #1257; not public yet) or later, for example
-   `git archive c3d053465 okkama-rs/crates/okkama-ext okkama-rs/crates/okkama-ext-macros okkama-rs/crates/okkama-ext-abi`.
+   Okkama's `okkama-rs/crates` at `31325422a` (the SDK under MIT OR Apache-2.0, #1238, with
+   #1257; Okkama PR #1342) or later, for example
+   `git archive 31325422a okkama-rs/crates/okkama-ext okkama-rs/crates/okkama-ext-macros okkama-rs/crates/okkama-ext-abi`.
    From that revision on their `Cargo.toml` files state `edition`, `rust-version` and
    `license = "MIT OR Apache-2.0"` themselves, so a standalone copy builds as it is (older
    revisions inherit them from the Okkama workspace and are GPL-3.0-only). To build from the
    `.crate` files a release would publish instead, run `python3 tools/sdk/check.py OUT --commit
-   c3d053465` in that Okkama checkout, check the sha256 of `OUT/pkg/crates/*.crate`
+   31325422a` in that Okkama checkout, check the sha256 of `OUT/pkg/crates/*.crate`
    (`okkama-ext-abi-0.1.0.crate` `c533945a0625fbe190828c546fcd93926c19a720cbaece9ae8633aafdd38da04`,
    `okkama-ext-macros-0.1.0.crate` `b1371e19eeb31fb8c5aaf4041851a30177547e755dd6796b9afdad059e141f2b`,
    `okkama-ext-0.1.0.crate` `033bca715b17d61834896c485557afe2df77c81c0700fd43a541d7c9f2c2c4ff`),
@@ -465,7 +465,7 @@ any additional terms or conditions.
 The native library is built from `native/` and `core/` together with the Rust crates pinned in
 `native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
 distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
-`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from Okkama `c3d053465` (#1238) on;
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from Okkama `31325422a` (#1238) on;
 SDK revisions before it, such as d79ec7cc4, are GPL-3.0-only, and a distributed library built
 with one of those may have to meet GPL-3.0 terms.
 
