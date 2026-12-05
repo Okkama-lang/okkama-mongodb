@@ -30,11 +30,19 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
 1. Install Okkama 0.7.2 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.2).
    Check the `.sha256`, then run `./install.sh --prefix DIR` and put `DIR/bin` on `PATH`
    (`scripts/install-okkama.sh DIR` does both).
-2. Get an SDK copy: the three crates `okkama-ext`, `okkama-ext-macros` and `okkama-ext-abi` of
-   Okkama's `okkama-rs/crates` at a revision with #1257, for example
-   `git archive d79ec7cc4 okkama-rs/crates/okkama-ext okkama-rs/crates/okkama-ext-macros okkama-rs/crates/okkama-ext-abi`.
-   In a standalone copy, give each `Cargo.toml` explicit `edition = "2024"`,
-   `rust-version = "1.97"` and `license = "GPL-3.0-only"` instead of the workspace settings.
+2. Get an SDK copy: the crates `okkama-ext`, `okkama-ext-macros` and `okkama-ext-abi` of
+   Okkama's `okkama-rs/crates` at `cef6eed4c` (the SDK under MIT OR Apache-2.0, #1238, with
+   #1257; not public yet) or later, for example
+   `git archive cef6eed4c okkama-rs/crates/okkama-ext okkama-rs/crates/okkama-ext-macros okkama-rs/crates/okkama-ext-abi`.
+   From that revision on their `Cargo.toml` files state `edition`, `rust-version` and
+   `license = "MIT OR Apache-2.0"` themselves, so a standalone copy builds as it is (older
+   revisions inherit them from the Okkama workspace and are GPL-3.0-only). To build from the
+   `.crate` files a release would publish instead, run `python3 tools/sdk/check.py OUT --commit
+   cef6eed4c` in that Okkama checkout, check the sha256 of `OUT/pkg/crates/*.crate`
+   (`okkama-ext-abi-0.1.0.crate` `4a66988b8a9700a1365d36cac1bf7b53bcc008388565a3daecae5e607d5bdf31`,
+   `okkama-ext-macros-0.1.0.crate` `b1371e19eeb31fb8c5aaf4041851a30177547e755dd6796b9afdad059e141f2b`,
+   `okkama-ext-0.1.0.crate` `63dd4e2d03965e546f530e7c33e19f462e76bd953a8189cbf31f76bedc1a62b3`),
+   unpack the three and patch all three in step 3, not only `okkama-ext`.
 3. In your project, depend on this package with a pinned version, allow its native code, and
    point Cargo at the SDK:
 
@@ -456,9 +464,9 @@ any additional terms or conditions.
 
 The native library is built from `native/` and `core/` together with the Rust crates pinned in
 `native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
-distributes a built library has to follow them too. At the SDK revision this package currently
-builds against, the SDK crates (`okkama-ext`, `okkama-ext-abi`, `okkama-ext-macros`) are
-GPL-3.0-only; a distributed library that links them may have to meet GPL-3.0 terms until it is
-built against an SDK under MIT OR Apache-2.0.
+distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from Okkama `cef6eed4c` (#1238) on;
+SDK revisions before it, such as d79ec7cc4, are GPL-3.0-only, and a distributed library built
+with one of those may have to meet GPL-3.0 terms.
 
 The MongoDB Rust driver it uses is Apache-2.0.
