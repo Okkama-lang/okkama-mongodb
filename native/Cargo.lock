@@ -1024,6 +1024,7 @@ dependencies = [
 [[package]]
 name = "okkama-ext"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 dependencies = [
  "num-bigint",
  "okkama-ext-abi",
@@ -1033,10 +1034,12 @@ dependencies = [
 [[package]]
 name = "okkama-ext-abi"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 
 [[package]]
 name = "okkama-ext-macros"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 dependencies = [
  "proc-macro2",
  "quote",

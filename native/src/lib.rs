@@ -13,6 +13,11 @@
 //! documents (`{error: {...}}`), so that partial results and labels survive;
 //! only failures to create a state are `NativeFailure`s.
 
+// A Failure carries labels, write errors and partial results for the Okkama
+// side; it is built only on the failure path, so its size does not matter
+// (as in mongodb_core).
+#![allow(clippy::result_large_err)]
+
 use mongodb_core::{Batch, Cursor as CoreCursor, Failure as CoreFailure, Flat, Limit, Mongo, Session as CoreSession};
 use okkama_ext::{Cancel, Failure, Shared, extension, native, state};
 
@@ -62,6 +67,7 @@ fn failed(failure: CoreFailure) -> Failure {
 
 /// A client from its settings document and an optional password (UTF-8
 /// bytes). Resolves `mongodb+srv` records; does not wait for a server.
+#[allow(clippy::too_many_arguments)]
 #[native(blocking)]
 fn connect(
     kinds: Vec<i64>,
