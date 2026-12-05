@@ -47,11 +47,19 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
    allow = ["mongodb"]
    ```
 
-   ```toml
-   # .cargo/config.toml in the project root (keep it out of version control)
-   [patch.crates-io]
-   okkama-ext = { path = "/ABSOLUTE/PATH/TO/SDK/okkama-ext" }
+   ```sh
+   # In the project root: crates.io replaced by a directory with the packed SDK and the
+   # crates of the package's native/Cargo.lock (keep .sdk and .cargo out of version control)
+   /PATH/TO/okkama-mongodb/scripts/sdk-candidate.sh /PATH/TO/OKKAMA "$PWD/.sdk" \
+     okkama-ext-abi-0.1.0.crate=SHA256 okkama-ext-macros-0.1.0.crate=SHA256 okkama-ext-0.1.0.crate=SHA256
+   mkdir -p .cargo && cp .sdk/config.toml .cargo/config.toml
    ```
+
+   `native/Cargo.lock` records the three SDK crates as crates.io packages and `blade build` is
+   `--locked`, so a `[patch.crates-io]` (which rewrites the lock) does not build; Cargo's source
+   replacement does. `scripts/sdk-candidate.sh` packs the SDK of an Okkama checkout with Okkama's
+   own `tools/sdk/check.py` packaging, checks each `.crate` against the sha256 given (all three or
+   none) and builds the directory source with every other crate of the lock checked against it.
 
 4. `blade sync` copies the package into `pkg/mongodb`, records it in `blade.lock` and runs no
    Cargo. `blade build` builds the library into `target/native/mongodb` (about a minute the first
@@ -377,10 +385,9 @@ insecure TLS options and PLAIN without TLS.
 
 ## Limitations
 
-- **SDK not published.** Building needs an SDK copy and a `[patch.crates-io]` entry (see
-  [Installation](#installation)), and hosted CI cannot build the native library (below). The
-  package's `native/Cargo.lock` records the SDK as a path dependency; when the SDK is published,
-  the patch goes away and the lock is regenerated.
+- **SDK not published.** Building needs the SDK packed into a Cargo directory source that replaces
+  crates.io (see [Installation](#installation)). The package's `native/Cargo.lock` records the
+  SDK as crates.io packages, so once the SDK is published it builds from crates.io unchanged.
 - **No prebuilt libraries.** ABI 1 has no binary distribution, so every application builds the
   library with Rust (about a minute; 15 MB on macOS arm64).
 - **Not covered:** change streams, GridFS, client-side field level encryption, Atlas Search index
@@ -406,7 +413,7 @@ insecure TLS options and PLAIN without TLS.
 | Rust integration tests (16): every BSON type through the server, CRUD, partial failures, bulk writes, indexes, transactions (commit, abort, conflict, cancelled operation, commit right after a cancelled one), cursor kill on close, drop and cancelled `getMore` (checked with `$currentOp`), deadlines and `killOp`, server-side stop of a cancelled read, TLS and X.509, auth, close, standalone CRUD | `cargo test --locked --manifest-path core/Cargo.toml --test live` (`MONGODB_TEST_REQUIRED=1` makes a missing server fail; `MONGODB_TEST_STANDALONE=1` adds the standalone) | the test deployment |
 | Okkama module tests | `okkama run -t src/mongodb.ok` | Okkama 0.7.2 |
 | Okkama end-to-end through the native library: 14 checks | `okkama run --ext native/target/release/libokkama_mongodb.{dylib,so} tests/live.ok` | SDK copy, the test deployment |
-| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh` and then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | SDK copy (`OKKAMA_EXT_PATCH`), the test deployment |
+| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh` and then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | the SDK packed by `scripts/sdk-candidate.sh` (`OKKAMA_SDK_CANDIDATE`), the test deployment |
 
 The test settings are `MONGODB_TEST_HOST`, `MONGODB_TEST_PORT` (37017), `MONGODB_TEST_PASSWORD`
 and `MONGODB_TEST_CERTS`. Their defaults are test-only placeholders for a throwaway container.
@@ -422,10 +429,15 @@ and `MONGODB_TEST_CERTS`. Their defaults are test-only placeholders for a throwa
   tests against a real MongoDB 8.0 replica set with auth and TLS, plus a standalone server. A
   missing server fails the job.
 - **native-and-smoke**: syncs and compiles an independent Blade project made from the README
-  examples. It then **fails on purpose with `BLOCKED`**, because the native library cannot be
-  built without a public SDK. Its end-to-end tests and the Blade build and run never show as
-  green. Once the SDK is reachable, set the repository variable `OKKAMA_EXT_PATCH` to
-  `git=URL,rev=REV` and the same job builds and runs everything.
+  examples. For the native library
+  the Okkama commit whose SDK crates it packs and the sha256 of all three (what Okkama's
+  `tools/sdk/check.py` prints for it) come together, as the `workflow_dispatch` inputs
+  `sdk_candidate` and `sdk_crate_sha256` or as the pin `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256`
+  (empty today); one without the other fails the run. The job packs the SDK on the runner
+  (`scripts/sdk-candidate.sh`, every `.crate` checked), builds against it through Cargo source
+  replacement with `--locked` and an empty `CARGO_HOME`, and runs the Blade build and run and the
+  Okkama tests. With neither and the SDK not on crates.io it **fails on purpose with `BLOCKED`**
+  (Okkama-lang/okkama#1238); it never shows a skipped integration as green.
 
 ## Layout
 

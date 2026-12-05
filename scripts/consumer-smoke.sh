@@ -7,11 +7,15 @@
 #   scripts/consumer-smoke.sh MAIN.ok [EXPECTED_OUTPUT_FILE]
 #
 # OKKAMA_BIN    directory with the released okkama and blade (default: PATH)
-# OKKAMA_EXT_PATCH
-#               how Cargo finds the unpublished Rust SDK (#1238): a local
-#               path to an okkama-ext crate, or git=URL,rev=REV. Without it
-#               the project is synced and compiled, and the native build is
-#               reported as BLOCKED (exit 3).
+# OKKAMA_SDK_CANDIDATE
+#               where Cargo finds the unpublished Rust SDK (#1238): an OUT_DIR
+#               of scripts/sdk-candidate.sh. Its config.toml (crates.io
+#               replaced by a directory with the packed SDK and the locked
+#               crates) becomes the project's .cargo/config.toml.
+# OKKAMA_SDK_PUBLISHED=1
+#               okkama-ext 0.1.0 is on crates.io; Cargo needs no help.
+#               With neither, the project is synced and compiled, and the
+#               native build is reported as BLOCKED (exit 3).
 # SMOKE_DIR     where to build (default: a new temporary directory)
 # SMOKE_COMPILE_ONLY=1
 #               stop after `blade sync` and `okkama check` (no SDK needed)
@@ -45,20 +49,16 @@ if [[ "${SMOKE_COMPILE_ONLY:-0}" == "1" ]]; then
     echo "compiled against pkg/mongodb (native build not attempted)"
     exit 0
 fi
-if [[ -z "${OKKAMA_EXT_PATCH:-}" ]]; then
-    echo "BLOCKED: the Okkama Rust SDK (okkama-ext 0.1.0) is not published (Okkama-lang/okkama#1238)" >&2
-    echo "BLOCKED: and not in a public repository, so the native library cannot be built here." >&2
-    echo "BLOCKED: set OKKAMA_EXT_PATCH to an SDK copy to build and run." >&2
+if [[ -n "${OKKAMA_SDK_CANDIDATE:-}" ]]; then
+    mkdir -p .cargo
+    cp "$OKKAMA_SDK_CANDIDATE/config.toml" .cargo/config.toml
+    echo "== SDK candidate packed locally: $OKKAMA_SDK_CANDIDATE"
+elif [[ "${OKKAMA_SDK_PUBLISHED:-0}" != "1" ]]; then
+    echo "BLOCKED: the Okkama Rust SDK (okkama-ext 0.1.0) is not published (Okkama-lang/okkama#1238)," >&2
+    echo "BLOCKED: so the native library cannot be built here. Pack a candidate with" >&2
+    echo "BLOCKED: scripts/sdk-candidate.sh and set OKKAMA_SDK_CANDIDATE to its output." >&2
     exit 3
 fi
-mkdir -p .cargo
-case "$OKKAMA_EXT_PATCH" in
-    git=*)
-        url="${OKKAMA_EXT_PATCH#git=}"; rev="${url#*,rev=}"; url="${url%%,rev=*}"
-        printf '[patch.crates-io]\nokkama-ext = { git = "%s", rev = "%s" }\n' "$url" "$rev" > .cargo/config.toml ;;
-    *)
-        printf '[patch.crates-io]\nokkama-ext = { path = "%s" }\n' "$OKKAMA_EXT_PATCH" > .cargo/config.toml ;;
-esac
 echo "== blade build"
 blade build
 echo "== blade run"
