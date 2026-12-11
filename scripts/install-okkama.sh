@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Installs a released Okkama (default 0.7.2) for this machine into PREFIX,
+# Installs a released Okkama (default 0.7.5) for this machine into PREFIX,
 # after checking the archive against the release's .sha256.
 #
 #   scripts/install-okkama.sh PREFIX [VERSION]
 set -euo pipefail
 PREFIX="$1"
-VERSION="${2:-0.7.2}"
+VERSION="${2:-0.7.5}"
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) TARGET=linux-x86_64 ;;
     Darwin-arm64) TARGET=macos-aarch64 ;;
