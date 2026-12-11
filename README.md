@@ -432,12 +432,6 @@ and `MONGODB_TEST_CERTS`. Their defaults are test-only placeholders for a throwa
 
 ## License
 
-The owner has not chosen a license for this repository yet, so none is granted. The SDK it
-builds against is GPL-3.0-only, and the driver is Apache-2.0. Applications that distribute the
-built library need a license compatible with those.
-
-## License
-
 Licensed under either of
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
