@@ -29,7 +29,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  OKKAMA_VERSION: "0.7.2"
+  OKKAMA_VERSION: "0.7.5"
   RUST_VERSION: "1.97"
   # The Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238) is not on
   # crates.io. The native job packs the SDK crates of an Okkama commit with
@@ -50,7 +50,7 @@ env:
 
 jobs:
   okkama:
-    name: Okkama modules (released 0.7.2)
+    name: Okkama modules (released 0.7.5)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
