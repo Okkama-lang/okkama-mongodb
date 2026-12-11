@@ -6,37 +6,33 @@ sessions and transactions, and a native extension (C ABI 1, built with the Okkam
 the official MongoDB Rust driver, [mongodb](https://crates.io/crates/mongodb) 3.10.2.
 
 Status: 0.1.0, work in progress on branch `work/mongodb-package`. CI:
-[Actions](https://github.com/Okkama-lang/okkama-mongodb/actions/workflows/ci.yml). Read
-[What CI can and cannot check](#what-ci-can-and-cannot-check) first: building the native library
-needs the unpublished Rust SDK, so CI cannot run those jobs yet.
+[Actions](https://github.com/Okkama-lang/okkama-mongodb/actions/workflows/ci.yml). CI builds the
+native library and runs it end to end on Linux x86_64; see
+[What CI can and cannot check](#what-ci-can-and-cannot-check).
 
 ## Requirements and compatibility
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (release archives) | Native extensions need ABI 1, which loads on Unix only. macOS arm64 is fully verified; for Linux x86_64 see [docs/verification.md](docs/verification.md). |
+| Okkama / Blade | 0.7.5 (release archives) | Native extensions need ABI 1, which loads on Unix only. Verified end to end on macOS arm64 (locally) and Linux x86_64 (CI); see [docs/verification.md](docs/verification.md). |
 | Native ABI | 1 (`OKKAMA_EXT_ABI`) | Matched exactly by the host. |
-| Okkama Rust SDK | `okkama-ext` 0.1.0 with blocking cancellation (#1257), revision d79ec7cc4 | **Not published** yet (no crates.io release, not in a public repository). See [Installation](#installation). |
+| Okkama Rust SDK | `okkama-ext` 0.1.0 with blocking cancellation (#1257) | From crates.io; `native/Cargo.lock` pins the checksums of its three crates. |
 | Rust | 1.97 or newer, edition 2024 | Blade runs `cargo build --release --locked`. |
 | MongoDB server | 8.0 (tested 8.0.38) | Replica sets and standalone servers. `bulk_write` needs 8.0 (the `bulkWrite` command). Transactions need a replica set or a sharded cluster. Sharded clusters were not tested. |
 | Driver | mongodb 3.10.2 with bson 3, rustls 0.23 with ring, hickory DNS | No OpenSSL. `mongodb+srv://` URIs are resolved. |
 
 ## Installation
 
-The SDK is not on crates.io yet. The package's `native/Cargo.toml` asks for it as it will be
-published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published, the
-*application* tells Cargo where an SDK copy is. Steps from a clean checkout:
-
-1. Install Okkama 0.7.2 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.2).
+1. Install Okkama 0.7.5 from the [release page](https://github.com/Okkama-lang/okkama/releases/tag/v0.7.5).
    Check the `.sha256`, then run `./install.sh --prefix DIR` and put `DIR/bin` on `PATH`
-   (`scripts/install-okkama.sh DIR` does both).
-2. Get an SDK copy: the three crates `okkama-ext`, `okkama-ext-macros` and `okkama-ext-abi` of
-   Okkama's `okkama-rs/crates` at a revision with #1257, for example
-   `git archive d79ec7cc4 okkama-rs/crates/okkama-ext okkama-rs/crates/okkama-ext-macros okkama-rs/crates/okkama-ext-abi`.
-   In a standalone copy, give each `Cargo.toml` explicit `edition = "2024"`,
-   `rust-version = "1.97"` and `license = "GPL-3.0-only"` instead of the workspace settings.
-3. In your project, depend on this package with a pinned version, allow its native code, and
-   point Cargo at the SDK:
+   (`scripts/install-okkama.sh DIR` does both). Install Rust 1.97 or newer for the native library.
+2. The package's `native/Cargo.toml` asks for the Okkama Rust SDK from crates.io
+   (`okkama-ext = "0.1.0"`) and `native/Cargo.lock` pins it, so Cargo needs no configuration.
+   To build against an unreleased SDK instead, `scripts/sdk-candidate.sh` packs the SDK of an
+   Okkama checkout with Okkama's own `tools/sdk/check.py` packaging into a Cargo directory source
+   (each `.crate` checked against the sha256 given) whose `config.toml` goes into the project's
+   `.cargo/`.
+3. In your project, depend on this package with a pinned version and allow its native code:
 
    ```toml
    # blade.toml
@@ -45,12 +41,6 @@ published (`okkama-ext = "0.1.0"`) and ships no SDK code. Until it is published,
 
    [native]
    allow = ["mongodb"]
-   ```
-
-   ```toml
-   # .cargo/config.toml in the project root (keep it out of version control)
-   [patch.crates-io]
-   okkama-ext = { path = "/ABSOLUTE/PATH/TO/SDK/okkama-ext" }
    ```
 
 4. `blade sync` copies the package into `pkg/mongodb`, records it in `blade.lock` and runs no
@@ -377,10 +367,6 @@ insecure TLS options and PLAIN without TLS.
 
 ## Limitations
 
-- **SDK not published.** Building needs an SDK copy and a `[patch.crates-io]` entry (see
-  [Installation](#installation)), and hosted CI cannot build the native library (below). The
-  package's `native/Cargo.lock` records the SDK as a path dependency; when the SDK is published,
-  the patch goes away and the lock is regenerated.
 - **No prebuilt libraries.** ABI 1 has no binary distribution, so every application builds the
   library with Rust (about a minute; 15 MB on macOS arm64).
 - **Not covered:** change streams, GridFS, client-side field level encryption, Atlas Search index
@@ -404,9 +390,9 @@ insecure TLS options and PLAIN without TLS.
 | Test deployment: a single-node replica set `rs0` with keyFile auth and TLS offered (`preferTLS`), test users and an X.509 user; optionally a standalone server | `scripts/mongo-up.sh` (`MONGODB_STANDALONE=1` adds the standalone on 37018); `scripts/mongo-down.sh [--remove]` | Docker |
 | Rust unit tests: BSON columns for every type, failures, waiting and cancellation, poisoned transactions, refused insecure TLS options and PLAIN without TLS | `cargo test --locked --manifest-path core/Cargo.toml --lib` | Rust |
 | Rust integration tests (16): every BSON type through the server, CRUD, partial failures, bulk writes, indexes, transactions (commit, abort, conflict, cancelled operation, commit right after a cancelled one), cursor kill on close, drop and cancelled `getMore` (checked with `$currentOp`), deadlines and `killOp`, server-side stop of a cancelled read, TLS and X.509, auth, close, standalone CRUD | `cargo test --locked --manifest-path core/Cargo.toml --test live` (`MONGODB_TEST_REQUIRED=1` makes a missing server fail; `MONGODB_TEST_STANDALONE=1` adds the standalone) | the test deployment |
-| Okkama module tests | `okkama run -t src/mongodb.ok` | Okkama 0.7.2 |
-| Okkama end-to-end through the native library: 14 checks | `okkama run --ext native/target/release/libokkama_mongodb.{dylib,so} tests/live.ok` | SDK copy, the test deployment |
-| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh` and then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | SDK copy (`OKKAMA_EXT_PATCH`), the test deployment |
+| Okkama module tests | `okkama run -t src/mongodb.ok` | Okkama 0.7.5 |
+| Okkama end-to-end through the native library: 14 checks | `okkama run --ext native/target/release/libokkama_mongodb.{dylib,so} tests/live.ok` | Rust, the test deployment |
+| Independent Blade project (`blade sync/build/run`) running the README examples | `scripts/readme-examples.sh` and then `scripts/consumer-smoke.sh .test/readme/quickstart.ok tests/readme/quickstart.out` | `OKKAMA_SDK_PUBLISHED=1` (the SDK from crates.io) or an SDK packed by `scripts/sdk-candidate.sh` (`OKKAMA_SDK_CANDIDATE`), the test deployment |
 
 The test settings are `MONGODB_TEST_HOST`, `MONGODB_TEST_PORT` (37017), `MONGODB_TEST_PASSWORD`
 and `MONGODB_TEST_CERTS`. Their defaults are test-only placeholders for a throwaway container.
@@ -416,16 +402,20 @@ and `MONGODB_TEST_CERTS`. Their defaults are test-only placeholders for a throwa
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on pull requests with
 `contents: read` permissions:
 
-- **okkama**: released Okkama 0.7.2 (sha256 checked). It runs `okkama fmt --check`, `okkama lint`
+- **okkama**: released Okkama 0.7.5 (sha256 checked). It runs `okkama fmt --check`, `okkama lint`
   and `okkama check` on the modules, tests and README examples, plus the module tests.
 - **core**: rustfmt, clippy `-D warnings`, `cargo build --locked`, unit tests, and integration
   tests against a real MongoDB 8.0 replica set with auth and TLS, plus a standalone server. A
   missing server fails the job.
-- **native-and-smoke**: syncs and compiles an independent Blade project made from the README
-  examples. It then **fails on purpose with `BLOCKED`**, because the native library cannot be
-  built without a public SDK. Its end-to-end tests and the Blade build and run never show as
-  green. Once the SDK is reachable, set the repository variable `OKKAMA_EXT_PATCH` to
-  `git=URL,rev=REV` and the same job builds and runs everything.
+- **native-and-smoke** (native x86_64 runner): builds the native library against `okkama-ext`
+  0.1.0 from crates.io with `--locked` and an empty `CARGO_HOME`, then runs the README examples in
+  an independent Blade project (`blade sync/build/run`, output compared, `--no-native` refused) and
+  the Okkama end-to-end checks through the library against the test deployment. An unreleased SDK
+  can be tested instead: the Okkama commit whose SDK crates the job packs and the sha256 of all
+  three (what Okkama's `tools/sdk/check.py` prints) come together, as the `workflow_dispatch`
+  inputs `sdk_candidate` and `sdk_crate_sha256` or as the pin `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256`
+  (empty); one without the other fails the run. With neither and no SDK on crates.io the job
+  **fails on purpose with `BLOCKED`**; it never shows a skipped integration as green.
 
 ## Layout
 
