@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Packs an unpublished Okkama Rust SDK (okkama-ext 0.1.0, Okkama-lang/okkama#1238)
+# Packs an unreleased Okkama Rust SDK (okkama-ext from an Okkama commit, Okkama-lang/okkama#1238)
 # with Okkama's own packaging stage (tools/sdk/check.py: git archive of
 # okkama-rs at the commit, `publish = false` lifted in that copy, the file
 # lists checked, `cargo package` of the three crates, verified), so the .crate

@@ -8,7 +8,7 @@
 #
 # OKKAMA_BIN    directory with the released okkama and blade (default: PATH)
 # OKKAMA_SDK_CANDIDATE
-#               where Cargo finds the unpublished Rust SDK (#1238): an OUT_DIR
+#               where Cargo finds an unreleased Rust SDK (#1238): an OUT_DIR
 #               of scripts/sdk-candidate.sh. Its config.toml (crates.io
 #               replaced by a directory with the packed SDK and the locked
 #               crates) becomes the project's .cargo/config.toml.
@@ -54,9 +54,9 @@ if [[ -n "${OKKAMA_SDK_CANDIDATE:-}" ]]; then
     cp "$OKKAMA_SDK_CANDIDATE/config.toml" .cargo/config.toml
     echo "== SDK candidate packed locally: $OKKAMA_SDK_CANDIDATE"
 elif [[ "${OKKAMA_SDK_PUBLISHED:-0}" != "1" ]]; then
-    echo "BLOCKED: the Okkama Rust SDK (okkama-ext 0.1.0) is not published (Okkama-lang/okkama#1238)," >&2
-    echo "BLOCKED: so the native library cannot be built here. Pack a candidate with" >&2
-    echo "BLOCKED: scripts/sdk-candidate.sh and set OKKAMA_SDK_CANDIDATE to its output." >&2
+    echo "BLOCKED: no Okkama Rust SDK named, so the native library is not built. Set" >&2
+    echo "BLOCKED: OKKAMA_SDK_PUBLISHED=1 for okkama-ext 0.1.0 from crates.io, or" >&2
+    echo "BLOCKED: OKKAMA_SDK_CANDIDATE to the output of scripts/sdk-candidate.sh." >&2
     exit 3
 fi
 echo "== blade build"
