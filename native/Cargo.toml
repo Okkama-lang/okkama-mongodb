@@ -1,0 +1,31 @@
+[package]
+name = "okkama-mongodb-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Okkama native extension mongodb/native: the SDK glue over okkama-mongodb-core"
+
+[lib]
+name = "okkama_mongodb"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The Rust SDK as it will be published (Okkama #1238; SDK 0.1.0, ABI 1), at
+# least the revision with cancellation for blocking functions (#1257). It is
+# not on crates.io yet: until it is, the consumer points Cargo at an SDK copy
+# with [patch.crates-io] in a .cargo/config.toml (see README, "Installation").
+# This repository ships no SDK code.
+okkama-ext = "0.1.0"
+okkama-mongodb-core = { path = "../core" }
+
+[workspace]
+
+[profile.release]
+# Panics must unwind: the SDK turns them into OKK_PANIC.
+panic = "unwind"
+# With no debug info at all, the macOS linker of Xcode 27 writes a dylib that
+# dyld refuses ("mis-aligned LINKEDIT string pool"); line tables avoid it
+# (found by okkama-mysql).
+debug = "line-tables-only"

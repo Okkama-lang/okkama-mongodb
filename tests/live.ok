@@ -1,0 +1,787 @@
+module mongodb/live;
+
+// End-to-end checks of the package against a real deployment
+// (scripts/mongo-up.sh or the CI job), through the released toolchain and the
+// native library:
+//
+//     okkama run --ext native/target/release/libokkama_mongodb.dylib tests/live.ok
+//
+// Settings: MONGODB_TEST_HOST, MONGODB_TEST_PORT, MONGODB_TEST_PASSWORD and
+// MONGODB_TEST_CERTS (the directory of scripts/test-certs.sh), with the local
+// test defaults. Every check prints one line; any failure ends the run with a
+// nonzero status.
+
+import "../src/mongodb" take Mongo, MongoCredentials, MongoMechanism, MongoTls, MongoOptions,
+    MongoClient, MongoCollection, MongoError, MongoErrorInfo, MongoOutcome, MongoWrite,
+    MongoWriteConcern, Bson, BsonDocument, BsonField, BsonBinary, BsonDateTime, Decimal128,
+    ObjectId, SpecialDouble;
+import "crypto/secret" take SecretBytes;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "time/clock" take SystemClock, MonotonicInstant;
+import "async/timeout" take Within, TimedOut;
+import "async/scope" take FutureGroup;
+import "io/stdout" take Stdout;
+
+hidden object Settings {
+    has host, password, certs is string;
+    has port is int;
+
+    Settings() {
+        let env = Environment();
+        host = env.maybe("MONGODB_TEST_HOST").text() else "127.0.0.1";
+        port = env.maybe("MONGODB_TEST_PORT").int() else 37017;
+        password = env.maybe("MONGODB_TEST_PASSWORD").text() else "okkama-test-only";
+        certs = env.maybe("MONGODB_TEST_CERTS").text() else ".test/certs";
+    }
+
+    uri() is string {
+        "mongodb://" + host + ":" + port.string() + "/?replicaSet=rs0";
+    }
+
+    deployment(user is string, tls is MongoTls, options is MongoOptions) is Mongo {
+        Mongo(
+            uri: self.uri(),
+            credentials: MongoCredentials(user: user, password: SecretBytes(password)),
+            tls: tls,
+            options: options
+        );
+    }
+
+    options(operation_timeout is Duration) is MongoOptions {
+        MongoOptions(
+            app_name: "okkama-mongodb-live",
+            server_selection_timeout: Duration(seconds: 5.rat()),
+            operation_timeout: operation_timeout
+        );
+    }
+
+    async client() is MongoClient {
+        await self.deployment("okkama", MongoTls(), self.options(Duration(seconds: 30.rat())))
+            .client();
+    }
+
+    port() is int {
+        port;
+    }
+
+    authority(name is string) is string {
+        certs + "/" + name;
+    }
+}
+
+hidden object Report {
+    Report() {}
+
+    ok(name is string) is void {
+        Stdout().writeln("ok   " + name);
+    }
+}
+
+hidden object Elapsed {
+    has clock is SystemClock;
+    has started is MonotonicInstant;
+
+    Elapsed() {
+        let now = SystemClock();
+        clock = now;
+        started = now.monotonic_instant();
+    }
+
+    millis() is int {
+        int(clock.monotonic_instant().reading().minus(started.reading()).nanoseconds() / 1000000);
+    }
+}
+
+hidden object Pause {
+    has millis is int;
+
+    Pause(millis is int) {
+        self.millis = millis;
+    }
+
+    async run() is void {
+        await SystemClock().wait(Duration(seconds: millis / 1000));
+    }
+}
+
+// Operations and idle cursors on the server tagged with comment.
+hidden object Watcher {
+    has client is MongoClient;
+
+    Watcher(client is MongoClient) {
+        self.client = client;
+    }
+
+    async running(comment is string) is int {
+        await self.count(comment, false);
+    }
+
+    async idle(comment is string) is int {
+        await self.count(comment, true);
+    }
+
+    hidden async count(comment is string, idle is bool) is int {
+        let stage = BsonDocument(BsonField(
+            "$currentOp",
+            BsonDocument(BsonField("allUsers", true), BsonField("idleCursors", true))
+        ));
+        let tagged = BsonDocument(BsonField("$match", BsonDocument(BsonField("$or", [
+            Bson.document(BsonDocument(BsonField("command.comment", comment))),
+            Bson.document(BsonDocument(BsonField("cursor.originatingCommand.comment", comment))),
+            Bson.document(BsonDocument(BsonField("originatingCommand.comment", comment)))
+        ]))));
+        let ops = await client.database("admin").aggregate([stage, tagged]);
+        let all = await ops.all();
+        all.filter() -> op {
+            (op.maybe_text("type") else "") == "idleCursor" == idle;
+        }.size();
+    }
+}
+
+// A find that the server works on for millis per document.
+hidden object Slow {
+    has collection is MongoCollection;
+    has comment is string;
+    has millis is int;
+
+    Slow(collection is MongoCollection, comment is string, millis is int) {
+        self.collection = collection;
+        self.comment = comment;
+        self.millis = millis;
+    }
+
+    async run() is Maybe<BsonDocument> {
+        await collection.find_one(
+            filter: BsonDocument(BsonField("$where", "sleep(" + millis.string() + ") || true")),
+            comment: comment
+        );
+    }
+}
+
+hidden object Fresh {
+    has stamp is string;
+
+    Fresh() {
+        stamp = ObjectId().hex();
+    }
+
+    name(prefix is string) is string {
+        prefix + "_" + stamp;
+    }
+}
+
+async main() is int {
+    let settings = Settings();
+    let report = Report();
+    let fresh = Fresh();
+    let client = await settings.client();
+    defer client.close();
+    await client.ping();
+    let db = client.database("okkama_test");
+    let watcher = Watcher(client);
+
+    // Typed BSON: every type through the server, compared field by field.
+    let types = db.collection(fresh.name("types"));
+    let id = ObjectId();
+    let sent = BsonDocument(
+        BsonField("_id", id),
+        BsonField("double", 1.5),
+        BsonField("nan", Bson.special_double(SpecialDouble.nan)),
+        BsonField("inf", Bson.special_double(SpecialDouble.negative_infinity)),
+        BsonField("text", "Grüße, мир ☕"),
+        BsonField(
+            "nested",
+            BsonDocument(BsonField("deep", [Bson.int32(1), Bson.document(BsonDocument())]))
+        ),
+        BsonField("generic", BsonBinary([byte(0), byte(255)])),
+        BsonField(
+            "uuid",
+            BsonBinary(
+                4,
+                [
+                    byte(1),
+                    byte(2),
+                    byte(3),
+                    byte(4),
+                    byte(5),
+                    byte(6),
+                    byte(7),
+                    byte(8),
+                    byte(9),
+                    byte(10),
+                    byte(11),
+                    byte(12),
+                    byte(13),
+                    byte(14),
+                    byte(15),
+                    byte(16)
+                ]
+            )
+        ),
+        BsonField("user", BsonBinary(128, [byte(7)])),
+        BsonField("yes", true),
+        BsonField("when", BsonDateTime(1700000000123)),
+        BsonField("before_1970", BsonDateTime(-1)),
+        BsonField("null", Bson.null_value),
+        BsonField("regex", Bson.regex("^a.c$", "i")),
+        BsonField("code", Bson.javascript("return 1")),
+        BsonField(
+            "scoped",
+            Bson.javascript_with_scope("x", BsonDocument(BsonField("x", Bson.int32(1))))
+        ),
+        BsonField("i32_min", Bson.int32(-2147483648)),
+        BsonField("i32_max", Bson.int32(2147483647)),
+        BsonField("i64_min", Bson.int64(-9223372036854775808)),
+        BsonField("i64_max", 9223372036854775807),
+        BsonField("ts", Bson.timestamp(1700000000, 7)),
+        BsonField("price", Decimal128("1.10")),
+        BsonField("huge", Decimal128("-9.999999999999999999999999999999999E+6144")),
+        BsonField("from_decimal", Decimal128("1.999e1")),
+        BsonField("min", Bson.min_key),
+        BsonField("max", Bson.max_key),
+        BsonField("symbol", Bson.symbol("sym")),
+        BsonField("undefined", Bson.undefined),
+        BsonField(
+            "pointer",
+            Bson.db_pointer("okkama_test.other", ObjectId("65a1b2c3d4e5f60718293a4b"))
+        )
+    );
+    confirm await types.insert_one(sent) == Bson.object_id(id);
+    let back = (await types.find_one(BsonDocument(BsonField("_id", id)))) else BsonDocument();
+    confirm back.names() == sent.names();
+    confirm back.int32("i32_max") == 2147483647 && back.int64("i64_min") == -9223372036854775808;
+    confirm back.decimal128("price").string() == "1.10"
+        && back.get("from_decimal") == Bson.decimal128(Decimal128("19.99"));
+    confirm back.binary("uuid").subtype() == 4 && back.binary("user").subtype() == 128;
+    confirm back.datetime("before_1970").millis() == -1;
+    confirm back.get("nan") == Bson.special_double(SpecialDouble.nan);
+    let same = (0..sent.size()).all() -> index {
+        sent.names()[index] == "from_decimal" || sent.values()[index] == back.values()[index];
+    };
+    confirm same;
+    // Widths are kept on the server: $type sees int and long and decimal.
+    confirm await types.count(BsonDocument(
+        BsonField("i32_max", BsonDocument(BsonField("$type", "int"))),
+        BsonField("i64_max", BsonDocument(BsonField("$type", "long"))),
+        BsonField("price", BsonDocument(BsonField("$type", "decimal")))
+    )) == 1;
+    // null and missing differ.
+    confirm back.is_null("null") && back.maybe("absent") == Maybe<Bson>.none;
+    confirm await types.count(
+        BsonDocument(BsonField("null", BsonDocument(BsonField("$type", "null"))))
+    ) == 1;
+    confirm await types.count(BsonDocument(BsonField("absent", Bson.null_value))) == 1;
+    confirm await types.count(
+        BsonDocument(BsonField("absent", BsonDocument(BsonField("$exists", true))))
+    ) == 0;
+    let wrong = try {
+        back.int32("i64_max");
+        "";
+    }
+    catch MongoError.wrong_type(_, expected, actual) {
+        expected + "/" + actual;
+    };
+    confirm wrong == "int32/long";
+    let refused = try {
+        await types.insert_one(BsonDocument(BsonField("x", Bson.int32(2147483648))));
+        "";
+    }
+    catch MongoError.invalid_argument(message) {
+        message;
+    };
+    confirm refused == "document.x: an int32 is -2^31..2^31-1";
+    report.ok(
+        "typed BSON: 29 types and widths round-trip, null is not missing, ranges checked before sending"
+    );
+
+    // CRUD and cursors.
+    let people = db.collection(fresh.name("people"));
+    let ids = await people.insert_many([
+        BsonDocument(BsonField("name", "Ada"), BsonField("n", Bson.int32(1))),
+        BsonDocument(BsonField("name", "Grace"), BsonField("n", Bson.int32(2))),
+        BsonDocument(
+            BsonField("_id", 7),
+            BsonField("name", "Edsger"),
+            BsonField("n", Bson.int32(3))
+        )
+    ]);
+    confirm ids.size() == 3 && ids[2] == Bson.int64(7);
+    let updated = await people.update_one(
+        BsonDocument(BsonField("name", "Ada")),
+        BsonDocument(BsonField("$inc", BsonDocument(BsonField("n", Bson.int32(10)))))
+    );
+    confirm updated.matched() == 1 && updated.modified() == 1;
+    let staged = await people.update_many(
+        BsonDocument(),
+        [BsonDocument(BsonField("$set", BsonDocument(BsonField("seen", true))))]
+    );
+    confirm staged.modified() == 3;
+    let upserted = await people.update_one(
+        filter: BsonDocument(BsonField("name", "Barbara")),
+        update: BsonDocument(BsonField("$set", BsonDocument(BsonField("n", Bson.int32(4))))),
+        upsert: true
+    );
+    confirm upserted.upserted_id() != Maybe<Bson>.none;
+    confirm (await people.replace_one(
+        BsonDocument(BsonField("_id", 7)),
+        BsonDocument(BsonField("name", "Dijkstra"))
+    )).modified() == 1;
+    let after = await people.find_one_and_update(
+        filter: BsonDocument(BsonField("name", "Ada")),
+        update: BsonDocument(BsonField("$inc", BsonDocument(BsonField("n", Bson.int32(1))))),
+        return_after: true
+    );
+    confirm (after else BsonDocument()).int32("n") == 12;
+    confirm await people.count() == 4 && (await people.distinct("name")).size() == 4;
+    let cursor = await people.find(
+        sort: BsonDocument(BsonField("name", 1)),
+        projection: BsonDocument(BsonField("_id", 0), BsonField("name", 1)),
+        batch_size: 2
+    );
+    let first = await cursor.next();
+    confirm (first else BsonDocument()).text("name") == "Ada";
+    let rest = await cursor.all();
+    confirm rest.size() == 3
+        && rest[2].text("name") == "Grace"
+        && await cursor.next() == Maybe<BsonDocument>.none;
+    let totals = await (await people.aggregate([
+        BsonDocument(BsonField("$group", BsonDocument(
+            BsonField("_id", Bson.null_value),
+            BsonField("total", BsonDocument(BsonField("$sum", "$n")))
+        )))
+    ])).all();
+    confirm totals[0].int("total") == 12 + 2 + 4;
+    confirm await people.delete_many(
+        BsonDocument(BsonField("n", BsonDocument(BsonField("$lt", 5))))
+    ) == 2;
+    confirm (await people.find_one_and_delete(BsonDocument(BsonField("name", "Ada")))) !=
+        Maybe<BsonDocument>.none;
+    confirm await people.delete_one(BsonDocument()) == 1 && await people.count() == 0;
+    confirm (await db.collection_names()).contains(people.name());
+    report.ok(
+        "CRUD: insert, update (operators and pipeline), upsert, replace, find_one_and_*, count, distinct, delete"
+    );
+    report.ok("cursors: next(), all() over batches of 2, aggregate");
+
+    // Partial failures: insert_many and bulk writes, ordered and unordered.
+    let partial = db.collection(fresh.name("partial"));
+    await partial.insert_one(BsonDocument(BsonField("_id", 2)));
+    let batch = [1, 2, 3, 2, 4].map() -> n {
+        BsonDocument(BsonField("_id", n));
+    };
+    let thrown = try {
+        await partial.insert_many(batch);
+        0;
+    }
+    catch MongoError.write(code, _, outcome, failed, _, _) {
+        confirm outcome == MongoOutcome.partial && failed == 1;
+        code;
+    };
+    confirm thrown == 11000;
+    await partial.delete_many(BsonDocument(BsonField("_id", BsonDocument(BsonField("$ne", 2)))));
+    let unordered = await partial.insert_many_report(documents: batch, ordered: false);
+    confirm unordered.inserted() == [0, 2, 4] && unordered.outcome() == MongoOutcome.partial;
+    confirm unordered.write_errors().map() -> e {
+        e.index();
+    } == [1, 3];
+    confirm unordered.write_errors()[0].code() == 11000 && !unordered.complete();
+    let clean = await partial.insert_many_report([BsonDocument(BsonField("_id", 9))]);
+    confirm clean.complete() && clean.inserted() == [0];
+    let bulk = await client.bulk_write([
+        MongoWrite.insert_one(partial, BsonDocument(BsonField("_id", 20))),
+        MongoWrite.update_one(
+            partial,
+            BsonDocument(BsonField("_id", 20)),
+            BsonDocument(BsonField("$set", BsonDocument(BsonField("x", 1)))),
+            false
+        ),
+        MongoWrite.replace_one(
+            partial,
+            BsonDocument(BsonField("_id", 21)),
+            BsonDocument(BsonField("y", 1)),
+            true
+        ),
+        MongoWrite.delete_one(partial, BsonDocument(BsonField("_id", 9)))
+    ]);
+    confirm bulk.inserted() == 1
+        && bulk.matched() == 1
+        && bulk.upserted() == 1
+        && bulk.deleted() == 1;
+    confirm bulk.results().size() == 4;
+    let dup = [
+        MongoWrite.insert_one(partial, BsonDocument(BsonField("_id", 30))),
+        MongoWrite.insert_one(partial, BsonDocument(BsonField("_id", 20))),
+        MongoWrite.insert_one(partial, BsonDocument(BsonField("_id", 31)))
+    ];
+    let ordered = await client.bulk_write_report(dup);
+    confirm ordered.outcome() == MongoOutcome.partial && ordered.write_errors()[0].index() == 1;
+    confirm (ordered.result() else bulk).inserted() == 1;
+    let all_tried = await client.bulk_write_report(writes: dup, ordered: false);
+    confirm all_tried.write_errors().size() == 2 && (all_tried.result() else bulk).inserted() == 1;
+    report.ok(
+        "partial failures: insert_many ordered (throws write, 1 failed) and unordered report [0, 2, 4]; bulk_write ordered/unordered"
+    );
+
+    // Indexes.
+    let indexed = db.collection(fresh.name("indexed"));
+    confirm await indexed.create_index(
+        keys: BsonDocument(BsonField("email", 1)),
+        name: "email_unique",
+        unique: true
+    ) == "email_unique";
+    await indexed.create_index(
+        keys: BsonDocument(BsonField("at", 1)),
+        expire_after: Duration(seconds: 3600.rat())
+    );
+    let specs = await indexed.indexes();
+    confirm specs.size() == 3;
+    confirm specs.any() -> spec {
+        spec.text("name") == "email_unique" && spec.boolean("unique");
+    };
+    confirm specs.any() -> spec {
+        spec.maybe("expireAfterSeconds") != Maybe<Bson>.none;
+    };
+    await indexed.insert_one(BsonDocument(BsonField("email", "a@example.com")));
+    let duplicate = try {
+        await indexed.insert_one(BsonDocument(BsonField("email", "a@example.com")));
+        "";
+    }
+    catch MongoError.write(code, _, outcome, _, _, message) {
+        confirm code == 11000 && outcome == MongoOutcome.not_applied;
+        message;
+    };
+    confirm duplicate != "" && !duplicate.contains("a@example.com");
+    await indexed.drop_index("email_unique");
+    await indexed.insert_one(BsonDocument(BsonField("email", "a@example.com")));
+    await indexed.drop_indexes();
+    confirm (await indexed.indexes()).size() == 1;
+    report.ok(
+        "indexes: unique and TTL created and listed, duplicate key 11000 without values, dropped"
+    );
+
+    // Transactions.
+    let accounts = db.collection(fresh.name("accounts"));
+    await accounts.insert_one(BsonDocument(BsonField("_id", "a"), BsonField("balance", 100)));
+    let session = await client.session();
+    defer session.close();
+    let inside = accounts.through(session);
+    await session.start_transaction(write_concern: Maybe.some(MongoWriteConcern()));
+    confirm session.in_transaction();
+    await inside.update_one(
+        BsonDocument(BsonField("_id", "a")),
+        BsonDocument(BsonField("$inc", BsonDocument(BsonField("balance", -30))))
+    );
+    await inside.insert_one(BsonDocument(BsonField("_id", "entry"), BsonField("amount", 30)));
+    confirm await inside.count() == 2 && await accounts.count() == 1;
+    confirm (await (await inside.find(batch_size: 1)).all()).size() == 2;
+    await session.commit();
+    confirm !session.in_transaction() && await accounts.count() == 2;
+    await session.start_transaction();
+    await session.database("okkama_test").collection(accounts.name()).insert_one(
+        BsonDocument(BsonField("_id", "gone"))
+    );
+    await session.abort();
+    confirm await accounts.count() == 2;
+    let other = await client.session();
+    defer other.close();
+    await session.start_transaction();
+    await other.start_transaction();
+    await inside.update_one(
+        BsonDocument(BsonField("_id", "a")),
+        BsonDocument(BsonField("$inc", BsonDocument(BsonField("balance", 1))))
+    );
+    let conflict = try {
+        await accounts.through(other).update_one(
+            BsonDocument(BsonField("_id", "a")),
+            BsonDocument(BsonField("$inc", BsonDocument(BsonField("balance", 1))))
+        );
+        MongoError.closed;
+    }
+    catch failure is MongoError {
+        failure;
+    };
+    confirm MongoErrorInfo(conflict).transient() && MongoErrorInfo(conflict).code() == 112;
+    await other.abort();
+    await session.commit();
+    let after_abort = try {
+        await other.commit();
+        false;
+    }
+    catch MongoError.transaction(_) {
+        true;
+    };
+    confirm after_abort;
+    let balance = (await accounts.find_one(
+        BsonDocument(BsonField("_id", "a"))
+    )) else BsonDocument();
+    confirm balance.int("balance") == 71;
+    report.ok(
+        "transactions: commit, abort, read own writes, write conflict is TransientTransactionError (not retried)"
+    );
+
+    // Cursor cleanup: close kills the server cursor.
+    let many = db.collection(fresh.name("many"));
+    await many.insert_many((0..50).map() -> n {
+        BsonDocument(BsonField("n", n));
+    });
+    let tag = fresh.name("close");
+    let open = await many.find(batch_size: 5, comment: tag);
+    confirm (await open.next()) != Maybe<BsonDocument>.none;
+    confirm await watcher.idle(tag) == 1;
+    open.close();
+    let killed = Elapsed();
+    loop {
+        last if await watcher.idle(tag) == 0;
+        confirm killed.millis() < 3000;
+        await Pause(millis: 10).run();
+    }
+    let reread = try {
+        await open.next();
+        false;
+    }
+    catch MongoError.cursor_closed {
+        true;
+    };
+    confirm reread;
+    report.ok("cursor close: killCursors, gone from the server in " + killed.millis().string() +
+        " ms, later reads cursor_closed");
+
+    // A cancelled cursor read ends the cursor: closed() at once, and the next
+    // read throws cursor_closed instead of going on after the batch.
+    let trickle = await many.find(
+        filter: BsonDocument(BsonField("$where", "sleep(200) || true")),
+        batch_size: 2
+    );
+    confirm (await trickle.next()) != Maybe<BsonDocument>.none;
+    confirm (await trickle.next()) != Maybe<BsonDocument>.none;
+    let cut is Within<Maybe<BsonDocument>> = Within(
+        origin: trickle.next(),
+        limit: Duration(seconds: 1 / 10),
+        clock: SystemClock()
+    );
+    let cut_timed_out = try {
+        await cut.outcome();
+        false;
+    }
+    catch failure is TimedOut {
+        true;
+    };
+    confirm cut_timed_out && trickle.closed();
+    let after_cut = try {
+        await trickle.next();
+        false;
+    }
+    catch MongoError.cursor_closed {
+        true;
+    };
+    confirm after_cut;
+    report.ok("cancelled cursor read: cursor closed at once, later reads cursor_closed");
+
+    // Cancellation: a Within deadline releases the caller, the server stops
+    // the read (the driver drops the connection).
+    let slow_tag = fresh.name("slow");
+    let elapsed = Elapsed();
+    let limited is Within<Maybe<BsonDocument>> = Within(
+        origin: Slow(collection: many, comment: slow_tag, millis: 5000).run(),
+        limit: Duration(seconds: 3 / 10),
+        clock: SystemClock()
+    );
+    let timed_out = try {
+        await limited.outcome();
+        false;
+    }
+    catch failure is TimedOut {
+        true;
+    };
+    let released = elapsed.millis();
+    confirm timed_out && released < 1500;
+    let stopped = Elapsed();
+    loop {
+        last if await watcher.running(slow_tag) == 0;
+        confirm stopped.millis() < 3000;
+        await Pause(millis: 10).run();
+    }
+    report.ok(
+        "Within 300 ms around a 5 s find: released in " + released.string() +
+            " ms, stopped on the server within " + stopped.millis().string() + " ms"
+    );
+
+    // A cancelled operation inside a transaction aborts the transaction.
+    let txn = await client.session();
+    defer txn.close();
+    await txn.start_transaction();
+    await accounts.through(txn).insert_one(BsonDocument(BsonField("_id", "never")));
+    let in_txn is Within<Maybe<BsonDocument>> = Within(
+        origin: Slow(collection: accounts.through(txn), comment: fresh.name("txn"), millis: 3000)
+            .run(),
+        limit: Duration(seconds: 2 / 10),
+        clock: SystemClock()
+    );
+    let txn_timed_out = try {
+        await in_txn.outcome();
+        false;
+    }
+    catch failure is TimedOut {
+        true;
+    };
+    confirm txn_timed_out;
+    // Right away, without waiting for the background abort: the transaction
+    // is poisoned, so commit() refuses it.
+    let commit_refused = try {
+        await txn.commit();
+        false;
+    }
+    catch MongoError.transaction(_) {
+        true;
+    };
+    confirm commit_refused;
+    let aborted = Elapsed();
+    loop {
+        last if txn.interrupted() == 1;
+        confirm aborted.millis() < 5000;
+        await Pause(millis: 10).run();
+    }
+    confirm !txn.in_transaction()
+        && await accounts.count(BsonDocument(BsonField("_id", "never"))) == 0;
+    await txn.abort();
+    report.ok(
+        "cancelled operation in a transaction: commit refused at once, transaction aborted, its insert never applied"
+    );
+
+    // operation_timeout on a write: unknown outcome, and the write is stopped
+    // on the server (killOp).
+    let bounded = await settings.deployment(
+        "okkama",
+        MongoTls(),
+        settings.options(Duration(seconds: 3 / 10))
+    ).client();
+    defer bounded.close();
+    let slow_writes = bounded.database("okkama_test").collection(many.name());
+    await slow_writes.count(timeout: Duration(seconds: 10.rat()));
+    let write_started = Elapsed();
+    let unknown = try {
+        await slow_writes.update_many(
+            BsonDocument(BsonField("$where", "sleep(100) || true")),
+            BsonDocument(BsonField("$set", BsonDocument(BsonField("touched", true))))
+        );
+        MongoOutcome.not_applied;
+    }
+    catch MongoError.timeout(outcome, _) {
+        outcome;
+    };
+    let gave_up = write_started.millis();
+    confirm unknown == MongoOutcome.unknown && gave_up < 1500;
+    let stop = Elapsed();
+    loop {
+        last if bounded.interrupts() == 1;
+        confirm stop.millis() < 3000;
+        await Pause(millis: 10).run();
+    }
+    let touched = await slow_writes.count(
+        filter: BsonDocument(BsonField("touched", true)),
+        timeout: Duration(seconds: 10.rat())
+    );
+    await Pause(millis: 1000).run();
+    confirm await slow_writes.count(
+        filter: BsonDocument(BsonField("touched", true)),
+        timeout: Duration(seconds: 10.rat())
+    ) == touched;
+    confirm touched < 50;
+    report.ok(
+        "operation_timeout 300 ms on update_many: timeout(unknown) after " +
+            gave_up.string() + " ms, killOp sent, " + touched.string() +
+            " of 50 documents touched before it stopped"
+    );
+
+    // Concurrency: four tasks share the client's pool.
+    let started = Elapsed();
+    let group is FutureGroup<Maybe<BsonDocument>> = FutureGroup();
+    let jobs = [1, 2, 3, 4].map() -> number {
+        let job = Slow(collection: types, comment: fresh.name("par" + number.string()), millis: 400)
+            .run();
+        group.start(job);
+        job;
+    };
+    await group.wait();
+    let finished = jobs.map() -> job {
+        await job;
+    };
+    confirm finished.all() -> found {
+        found != Maybe<BsonDocument>.none;
+    };
+    confirm started.millis() < 1500;
+    report.ok(
+        "four concurrent tasks, 400 ms on the server each, in " + started.millis().string() + " ms"
+    );
+
+    // Authentication and TLS.
+    let wrong_password = await Mongo(
+        uri: settings.uri(),
+        credentials: MongoCredentials(user: "okkama", password: SecretBytes("not-the-password")),
+        options: settings.options(Duration(seconds: 10.rat()))
+    ).client();
+    defer wrong_password.close();
+    let auth = try {
+        await wrong_password.ping();
+        "";
+    }
+    catch MongoError.auth(message) {
+        message;
+    };
+    confirm auth != "" && !auth.contains("not-the-password");
+    let verified = await settings.deployment(
+        "okkama",
+        MongoTls(authority: settings.authority("ca.pem")),
+        settings.options(Duration(seconds: 10.rat()))
+    ).client();
+    defer verified.close();
+    await verified.ping();
+    let unrelated = await settings.deployment(
+        "okkama",
+        MongoTls(authority: settings.authority("other-ca.pem")),
+        MongoOptions(server_selection_timeout: Duration(seconds: 3 / 2))
+    ).client();
+    defer unrelated.close();
+    let tls_refused = try {
+        await unrelated.ping();
+        "";
+    }
+    catch MongoError.connect(message) {
+        message;
+    };
+    confirm tls_refused.contains("TLS") && !tls_refused.contains(settings.port().string());
+    let x509 = await Mongo(
+        uri: settings.uri(),
+        credentials: MongoCredentials(mechanism: MongoMechanism.x509),
+        tls: MongoTls(
+            authority: settings.authority("ca.pem"),
+            certificate: settings.authority("client.pem")
+        ),
+        options: settings.options(Duration(seconds: 10.rat()))
+    ).client();
+    defer x509.close();
+    await x509.database("okkama_test").collection(fresh.name("x509")).insert_one(
+        BsonDocument(BsonField("by", "certificate"))
+    );
+    report.ok(
+        "auth and TLS: wrong password is auth (not echoed), verified TLS, unrelated CA refused, X.509 login"
+    );
+
+    // Closing.
+    let closing = await settings.client();
+    await closing.ping();
+    let shut = Elapsed();
+    await closing.shutdown();
+    confirm shut.millis() < 6000;
+    let after_close = try {
+        await closing.ping();
+        false;
+    }
+    catch MongoError.closed {
+        true;
+    };
+    confirm after_close && closing.closed();
+    report.ok("shutdown in " + shut.millis().string() + " ms; calls after it throw closed");
+    0;
+}
