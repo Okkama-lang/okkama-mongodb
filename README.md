@@ -60,7 +60,7 @@ where the SDK is available. It prints `Ada has 100.00`, `Ada 74.50, Grace 75.50`
 `total 150.00`.
 
 <!-- example: quickstart -->
-```okkama
+```typescript
 module app;
 
 import "pkg/mongodb/src/mongodb" take Mongo, MongoCredentials, MongoTls, MongoError, MongoErrorInfo,
@@ -151,7 +151,7 @@ Partial failures, a deadline and a cursor (prints `inserted [0, 2]`, `duplicate 
 `timed out` and `3 documents in batches`):
 
 <!-- example: deadlines -->
-```okkama
+```typescript
 module app;
 
 import "pkg/mongodb/src/mongodb" take Mongo, MongoCredentials, MongoTls, MongoOptions, BsonDocument,
